@@ -1,0 +1,44 @@
+/// Pure unit and contract tests for domain value objects, errors, slicing, glob matching, and LCS.
+namespace bleeds
+
+test "normalize_inclusive_range and normalize_getrange_bounds enforce Redis slicing bounds" {
+    let empty = normalize_inclusive_range(0, -1, 0)
+    assert empty.is_empty
+
+    let full = normalize_inclusive_range(0, -1, 5)
+    assert !full.is_empty && full.start == 0 && full.stop == 4
+
+    let tail = normalize_inclusive_range(-2, 10, 5)
+    assert !tail.is_empty && tail.start == 3 && tail.stop == 4
+
+    assert normalize_inclusive_range(4, 2, 5).is_empty
+
+    let getrange_zero = normalize_getrange_bounds(0, -100, 11)
+    assert !getrange_zero.is_empty && getrange_zero.start == 0 && getrange_zero.stop == 0
+    assert normalize_getrange_bounds(-100, -101, 11).is_empty
+}
+
+test "matches_glob supports wildcards, character classes, and escapes" {
+    assert matches_glob(b"h?llo", b"hello")
+    assert matches_glob(b"h*llo", b"heeeeello")
+    assert matches_glob(b"h[ae]llo", b"hallo")
+    assert !matches_glob(b"h[ae]llo", b"hillo")
+    assert matches_glob(b"h[^e]llo", b"hallo")
+    assert matches_glob(b"h[a-c]llo", b"hbllo")
+    assert matches_glob(b"a\\*b", b"a*b")
+    assert !matches_glob(b"a\\*b", b"axxb")
+}
+
+test "Error implements Show with canonical Redis wire messages" {
+    let wrong_type = Error.WrongType
+    let overflow = Error.IntegerOverflow
+    assert "$wrong_type" == "WRONGTYPE Operation against a key holding the wrong kind of value"
+    assert "$overflow" == "ERR increment or decrement would overflow"
+}
+
+test "compute_lcs finds longest common subsequence and contiguous match ranges" {
+    let result = compute_lcs(b"ohmytext", b"mynewtext", 2)
+    assert result.total_length == 6
+    assert result.subsequence.view_of().eq(b"mytext")
+    assert result.matches.len() == 2
+}

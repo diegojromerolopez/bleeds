@@ -2,6 +2,7 @@
 
 BLOOD ?= blood
 PORT ?= 6379
+APP_DIR := apps/bleeds
 BIN := bin/bleeds
 
 all: check lint test build
@@ -16,10 +17,16 @@ test:
 	$(BLOOD) test
 
 test-unit:
-	$(BLOOD) test resp_tests.blood store_tests.blood collections_tests.blood persistence_tests.blood commands_tests.blood
+	$(BLOOD) test \
+		$(APP_DIR)/domain/domain_tests.blood \
+		$(APP_DIR)/repositories/keyspace_tests.blood \
+		$(APP_DIR)/repositories/collections_tests.blood \
+		$(APP_DIR)/repositories/journal_tests.blood \
+		$(APP_DIR)/services/commands_tests.blood \
+		$(APP_DIR)/infrastructure/resp_tests.blood
 
 test-integration:
-	$(BLOOD) test integration_tests.blood
+	$(BLOOD) test $(APP_DIR)/infrastructure/integration_tests.blood
 
 build:
 	@mkdir -p bin

@@ -122,19 +122,38 @@ printf 'PING\r\nSET key value\r\nGET key\r\nQUIT\r\n' | nc 127.0.0.1 6379
 
 ---
 
-## Architecture & Blood Conventions
+## Architecture (Blood Workspace + DDD)
 
-- **Flat package root, single `namespace bleeds`, sibling `*_tests.blood`** (no `src/`, no mixed-namespace folders, zero namespace stutter):
-  - [`types.blood`](types.blood): Refinement types (`Port`, `DbIndex`), domain ADTs (`Value`, `Entry`, `Reply`, `Error` with `impl std.Show`, `DecodeResult`, `CommandOutcome`), and inclusive range normalizers guarded by `ensures` contracts.
-  - [`resp.blood`](resp.blood): Binary-safe RESP2 streaming decoder (`decode_command`) and encoder (`encode_reply`) with `requires`/`ensures` contracts.
-  - [`glob.blood`](glob.blood): Binary-safe Redis glob pattern matcher (`matches_glob`) with bounds contracts.
-  - [`persistence.blood`](persistence.blood): Dependency-inverted `service Journal default Journal.None` with `layer Journal.None` and `layer Journal.Aof` (RESP-framed AOF with absolute expiration timestamps and crash-safe replay).
-  - [`store.blood`](store.blood): Multi-database (16 DBs) keyspace, lazy + active expiration via injected `std.sys.Clock`, string/bitmap operations, per-key `WATCH` revision tracking, and illegal-state-free enums (`ExistenceGuard`, `ExpireCondition`).
-  - [`collections.blood`](collections.blood): List, Hash, Set, and Sorted Set (ZSet) engine using slice parameters (`[T]`) and typed enums (`ListSide`, `InsertPlacement`, `HashProjection`, `SetOperation`, `ZAddCondition`).
-  - [`commands.blood`](commands.blood): Command validation, routing, `MULTI`/`EXEC`/`DISCARD`/`WATCH`/`UNWATCH` transactions, and journal recording.
-  - [`server.blood`](server.blood): Non-blocking single-threaded `std.sys.Poll` + `std.sys.Net` event loop (`Server`, `step_once`, `serve`) with pipelining, active expiration ticks, graceful `QUIT`, and linear `std.os.Fd` management.
-  - [`main.blood`](main.blood): Thin CLI entrypoint wiring `Env`, startup AOF replay, and `provide` layers.
-- **Strict Lexicon & Dead-Code Gating**: [`blood-lint.json`](blood-lint.json) enables `{"lexicon": true}`, and `make lint` runs `blood lint --dead --entry bleeds.main` with 0 findings.
+`bleeds` uses a Blood workspace ([`workspace.blood`](workspace.blood)) hosting [`apps/bleeds`](apps/bleeds) organized in **Domain-Driven Design (DDD)** layers with strict Blood lexicon and dead-code gating ([`blood-lint.json`](blood-lint.json) enables `{"lexicon": true}`, `make lint` runs `blood lint --dead --entry bleeds.main`):
+
+```text
+bleeds/
+├── workspace.blood
+├── blood-lint.json
+├── apps/bleeds/
+│   ├── package.blood
+│   ├── main.blood                        # Composition root (Env wiring, AOF replay, provide layers)
+│   ├── domain/                           # Pure domain layer (zero I/O, zero needs)
+│   │   ├── model.blood                   # Refinement types (Port, DbIndex), Value, Entry, Error (Show), guards, LCS
+│   │   ├── glob.blood                    # Binary-safe Redis glob pattern matching
+│   │   └── domain_tests.blood
+│   ├── repositories/                     # Persistence & storage repositories
+│   │   ├── keyspace.blood                # Multi-DB Store (16 DBs), expiration via Clock, strings/bitmaps, WATCH revisions
+│   │   ├── collections.blood             # List, Hash, Set, and Sorted Set repository operations
+│   │   ├── journal.blood                 # service Journal (AOF port) + Journal.None / Journal.Aof adapters
+│   │   ├── keyspace_tests.blood
+│   │   ├── collections_tests.blood
+│   │   └── journal_tests.blood
+│   ├── services/                         # Application / domain services
+│   │   ├── commands.blood                # ClientSession, MULTI/EXEC/DISCARD/WATCH, command routing & orchestration
+│   │   └── commands_tests.blood
+│   └── infrastructure/                   # External interface adapters
+│       ├── resp.blood                    # Binary-safe RESP2 streaming codec (decode_command, encode_reply)
+│       ├── server.blood                  # Non-blocking kqueue/epoll TCP Server (std.sys.Poll + std.sys.Net)
+│       ├── resp_tests.blood
+│       └── integration_tests.blood       # Full-stack SimHost integration tests (lowest-level OS I/O mocked)
+└── tests/e2e/                            # Black-box E2E (redis-py, redis-cli, official Redis Tcl runner)
+```
 
 ---
 
@@ -142,8 +161,8 @@ printf 'PING\r\nSET key value\r\nGET key\r\nQUIT\r\n' | nc 127.0.0.1 6379
 
 | Tier | Files | What is Mocked | Command |
 | :--- | :--- | :--- | :--- |
-| **Unit tests** | `resp_tests.blood`, `store_tests.blood`, `collections_tests.blood`, `persistence_tests.blood`, `commands_tests.blood` | `Clock.Test`, `MemFs`, `Env.Test`, `Journal.None` | `make test-unit` |
-| **Integration tests** | `integration_tests.blood` | **Only lowest-level OS I/O** via Blood's `std.sim.SimHost` (`SimNet`, `SimPoll`, `SimFs`, `SimClock`, `SimSysEnv`) — full TCP server loop, RESP2 framing, commands, store, collections, and AOF journal run unmodified | `make test-integration` |
+| **Unit tests** | `apps/bleeds/{domain,repositories,services,infrastructure}/*_tests.blood` (excluding `integration_tests.blood`) | `Clock.Test`, `MemFs`, `Env.Test`, `Journal.None` | `make test-unit` |
+| **Integration tests** | `apps/bleeds/infrastructure/integration_tests.blood` | **Only lowest-level OS I/O** via Blood's `std.sim.SimHost` (`SimNet`, `SimPoll`, `SimFs`, `SimClock`, `SimSysEnv`) — full TCP server loop, RESP2 framing, commands, repositories, and AOF journal run unmodified | `make test-integration` |
 | **Docker E2E tests** | `Dockerfile`, `Dockerfile.e2e`, `docker-compose.e2e.yml`, `tests/e2e/run_e2e.sh`, `tests/e2e/test_e2e.py` | **Nothing** — `bleeds-server` runs in one Docker container while `test-runner-e2e` runs `redis-cli` + `redis-py` + raw socket tests against it from a second container | `make e2e` |
 | **Local E2E tests** | `tests/e2e/test_e2e.py` | **Nothing** — spawns local `./bin/bleeds`, including `SIGKILL` AOF crash-recovery restart tests | `make e2e-local` |
 | **Official Redis Tcl suite** | `tests/e2e/run_redis_tcl_tests.sh` | **Nothing** — runs official Redis `7.2.7` Tcl suites against live `./bin/bleeds` | `make test-redis-official` |

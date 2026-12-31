@@ -1,22 +1,5 @@
-/// Unit and contract tests for RESP2 streaming codec, glob matching, and slice bounds.
+/// Unit tests for RESP2 streaming codec.
 namespace bleeds
-
-test "normalize_inclusive_range and normalize_getrange_bounds enforce Redis slicing bounds" {
-    let empty = normalize_inclusive_range(0, -1, 0)
-    assert empty.is_empty
-
-    let full = normalize_inclusive_range(0, -1, 5)
-    assert !full.is_empty && full.start == 0 && full.stop == 4
-
-    let tail = normalize_inclusive_range(-2, 10, 5)
-    assert !tail.is_empty && tail.start == 3 && tail.stop == 4
-
-    assert normalize_inclusive_range(4, 2, 5).is_empty
-
-    let getrange_zero = normalize_getrange_bounds(0, -100, 11)
-    assert !getrange_zero.is_empty && getrange_zero.start == 0 && getrange_zero.stop == 0
-    assert normalize_getrange_bounds(-100, -101, 11).is_empty
-}
 
 test "decode_command parses multibulk and pipelined binary-safe frames" {
     let wire = b"*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nval\x00x\r\n"
@@ -74,15 +57,4 @@ test "encode_reply serializes every RESP2 reply variant" {
     encode_reply(mut output, .NullArray)
     encode_reply(mut output, .Array([.Integer(1), .BulkBytes(b"ok")]))
     assert output.to_str()? == "+PONG\r\n-ERR boom\r\n:-42\r\n$2\r\nhi\r\n$-1\r\n*-1\r\n*2\r\n:1\r\n$2\r\nok\r\n"
-}
-
-test "matches_glob supports wildcards, character classes, and escapes" {
-    assert matches_glob(b"h?llo", b"hello")
-    assert matches_glob(b"h*llo", b"heeeeello")
-    assert matches_glob(b"h[ae]llo", b"hallo")
-    assert !matches_glob(b"h[ae]llo", b"hillo")
-    assert matches_glob(b"h[^e]llo", b"hallo")
-    assert matches_glob(b"h[a-c]llo", b"hbllo")
-    assert matches_glob(b"a\\*b", b"a*b")
-    assert !matches_glob(b"a\\*b", b"axxb")
 }

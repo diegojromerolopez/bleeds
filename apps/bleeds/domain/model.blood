@@ -1,0 +1,446 @@
+/// Core domain types, refinement types, and reply/error representations for Bleeds.
+namespace bleeds
+
+/// Valid TCP listen port (1..=65535), enforced by refinement contract.
+pub type Port = u16 where self > 0
+
+/// Logical database index (0..15), matching Redis's default 16 databases.
+pub type DbIndex = u64 where self < 16
+
+/// Number of logical databases supported by the server.
+pub const DATABASE_COUNT: u64 = 16
+
+/// Normalized inclusive slice bounds `[start, stop]` within a sequence of length `length`.
+@derive(Copy, Eq, Show)
+pub struct SliceRange {
+    pub start: u64
+    pub stop: u64
+    pub is_empty: bool
+}
+
+/// Normalizes Redis-style signed inclusive bounds `[raw_start, raw_stop]` against `length`.
+/// Negative indices count from the end (`-1` is the last element).
+pub fn normalize_inclusive_range(raw_start: i64, raw_stop: i64, length: u64) -> SliceRange
+    ensures { range => range.is_empty || (range.start <= range.stop && range.stop < length) }
+{
+    if length == 0 {
+        return SliceRange { start: 0, stop: 0, is_empty: true }
+    }
+    let signed_length = length.to_i64()
+    let adjusted_start = if raw_start < 0 { signed_length + raw_start } else { raw_start }
+    let adjusted_stop = if raw_stop < 0 { signed_length + raw_stop } else { raw_stop }
+    let clamped_start = if adjusted_start < 0 { 0i64 } else { adjusted_start }
+    let clamped_stop = if adjusted_stop >= signed_length { signed_length - 1 } else { adjusted_stop }
+    if clamped_start > clamped_stop || clamped_start >= signed_length || clamped_stop < 0 {
+        SliceRange { start: 0, stop: 0, is_empty: true }
+    } else {
+        SliceRange { start: clamped_start.to_u64(), stop: clamped_stop.to_u64(), is_empty: false }
+    }
+}
+
+/// Normalizes Redis `GETRANGE` signed inclusive bounds against `length`.
+/// Unlike `LRANGE`, `GETRANGE` clamps a negative `stop` to `0` unless both inputs are negative
+/// with `raw_start > raw_stop`.
+pub fn normalize_getrange_bounds(raw_start: i64, raw_stop: i64, length: u64) -> SliceRange
+    ensures { range => range.is_empty || (range.start <= range.stop && range.stop < length) }
+{
+    if length == 0 || (raw_start < 0 && raw_stop < 0 && raw_start > raw_stop) {
+        return SliceRange { start: 0, stop: 0, is_empty: true }
+    }
+    let signed_length = length.to_i64()
+    let adjusted_start = if raw_start < 0 { signed_length + raw_start } else { raw_start }
+    let adjusted_stop = if raw_stop < 0 { signed_length + raw_stop } else { raw_stop }
+    let clamped_start = if adjusted_start < 0 { 0i64 } else { adjusted_start }
+    let clamped_stop = if adjusted_stop < 0 {
+        0i64
+    } else if adjusted_stop >= signed_length {
+        signed_length - 1
+    } else {
+        adjusted_stop
+    }
+    if clamped_start > clamped_stop || clamped_start >= signed_length {
+        SliceRange { start: 0, stop: 0, is_empty: true }
+    } else {
+        SliceRange { start: clamped_start.to_u64(), stop: clamped_stop.to_u64(), is_empty: false }
+    }
+}
+
+/// One scored member inside a Redis sorted set (ZSet).
+@derive(Eq, Show)
+pub struct ScoredMember {
+    pub member: Vec<u8>
+    pub score: f64
+}
+
+/// Value stored under a key in the in-memory database.
+pub enum Value {
+    String(Vec<u8>)
+    List(Vec<Vec<u8>>)
+    Hash(Map<Vec<u8>, Vec<u8>>)
+    Set(Map<Vec<u8>, bool>)
+    ZSet(Map<Vec<u8>, f64>)
+}
+
+/// Returns the Redis `TYPE` name for a stored value.
+pub fn Value.type_name(value: Value) -> str {
+    match value {
+        .String(_) => "string",
+        .List(_) => "list",
+        .Hash(_) => "hash",
+        .Set(_) => "set",
+        .ZSet(_) => "zset",
+    }
+}
+
+/// Storage entry bundling a value with an optional absolute UTC expiration in milliseconds.
+pub struct Entry {
+    pub value: Value
+    pub expire_at_ms: Option<i64>
+}
+
+/// Typed storage failure modes returned by store and collection operations.
+@derive(Copy, Eq)
+pub enum Error {
+    WrongType
+    NotInteger
+    IntegerOverflow
+    NotFloat
+    OutOfRange
+    MaxBulkSize
+    SyntaxError
+    IndexOutOfRange
+    NoSuchKey
+}
+
+/// Renders an `Error` as its canonical Redis RESP wire error string.
+impl std.Show for Error {
+    fn show(error: Error, mut output: str) {
+        let message = match error {
+            .WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
+            .NotInteger => "ERR value is not an integer or out of range",
+            .IntegerOverflow => "ERR increment or decrement would overflow",
+            .NotFloat => "ERR value is not a valid float",
+            .OutOfRange => "ERR value is out of range, must be positive",
+            .MaxBulkSize => "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
+            .SyntaxError => "ERR syntax error",
+            .IndexOutOfRange => "ERR index out of range",
+            .NoSuchKey => "ERR no such key",
+        }
+        output.push(message)
+    }
+}
+
+/// Structured RESP2 reply value serialized onto a client's output buffer.
+pub enum Reply {
+    SimpleString(str)
+    Error(str)
+    Integer(i64)
+    BulkBytes(Vec<u8>)
+    BulkString(str)
+    NullBulk
+    NullArray
+    Array(Vec<Reply>)
+}
+
+/// Result of executing one client command.
+pub struct CommandOutcome {
+    pub reply: Reply
+    pub should_close: bool
+}
+
+/// Constructs a normal (keep-open) command outcome.
+pub fn CommandOutcome.keep_open(move reply: Reply) -> CommandOutcome {
+    CommandOutcome { reply: move reply, should_close: false }
+}
+
+/// Constructs an outcome that flushes the reply and closes the connection.
+pub fn CommandOutcome.close_after(move reply: Reply) -> CommandOutcome {
+    CommandOutcome { reply: move reply, should_close: true }
+}
+
+/// One parsed Redis command: a non-empty list of raw byte arguments.
+pub struct Command {
+    pub arguments: Vec<Vec<u8>>
+}
+
+/// Outcome of attempting to decode one command from a client's input stream buffer.
+pub enum DecodeResult {
+    /// A complete command was decoded and `consumed` bytes should be dropped from the buffer.
+    Complete { command: Command, consumed: u64 }
+    /// An empty frame (e.g. blank line or `*-1\r\n`) was skipped; drop `consumed` bytes.
+    Ignored { consumed: u64 }
+    /// More bytes are needed before the frame completes.
+    Incomplete
+    /// A fatal RESP protocol violation occurred; send error and disconnect.
+    ProtocolError(str)
+}
+
+/// Existence precondition for `SET` — makes `NX` + `XX` simultaneously unrepresentable.
+@derive(Copy, Eq, Show)
+pub enum ExistenceGuard {
+    Any
+    OnlyAbsent
+    OnlyPresent
+}
+
+/// Valid conditional expiration rule — makes conflicting flags (`NX+XX`, `GT+LT`) unrepresentable.
+@derive(Copy, Eq, Show)
+pub enum ExpireCondition {
+    Always
+    IfAbsent
+    IfPresent
+    IfGreater
+    IfLess
+    IfPresentAndGreater
+    IfPresentAndLess
+}
+
+/// Which end of a Redis list an operation targets.
+@derive(Copy, Eq, Show)
+pub enum ListSide {
+    Left
+    Right
+}
+
+/// Placement relative to a pivot in `LINSERT`.
+@derive(Copy, Eq, Show)
+pub enum InsertPlacement {
+    Before
+    After
+}
+
+/// Projection for reading a Redis hash (`HKEYS`, `HVALS`, `HGETALL`).
+@derive(Copy, Eq, Show)
+pub enum HashProjection {
+    KeysOnly
+    ValuesOnly
+    KeysAndValues
+}
+
+/// Set algebra operation kind (`SUNION`, `SINTER`, `SDIFF`).
+@derive(Copy, Eq, Show)
+pub enum SetOperation {
+    Union
+    Intersection
+    Difference
+}
+
+/// Valid conditional update rule for `ZADD` — makes conflicting flag combinations unrepresentable.
+@derive(Copy, Eq, Show)
+pub enum ZAddCondition {
+    Always
+    IfAbsent
+    IfPresent
+    IfGreater
+    IfLess
+    IfPresentAndGreater
+    IfPresentAndLess
+}
+
+/// Score bound parsed from Redis `ZRANGEBYSCORE` / `ZCOUNT` syntax (`1.5`, `(1.5`, `-inf`, `+inf`).
+@derive(Copy, Eq)
+pub struct ScoreBound {
+    pub value: f64
+    pub exclusive: bool
+}
+
+/// One contiguous matched range pair `([a_start, a_end], [b_start, b_end])` produced by `LCS IDX`.
+@derive(Copy, Eq, Show)
+pub struct LcsMatch {
+    pub first_start: u64
+    pub first_end: u64
+    pub second_start: u64
+    pub second_end: u64
+}
+
+/// Result of computing the Longest Common Subsequence between two byte strings.
+pub struct LcsResult {
+    pub subsequence: Vec<u8>
+    pub matches: Vec<LcsMatch>
+    pub total_length: u64
+}
+
+/// Parses a Redis strict integer string (no leading/trailing whitespace, no leading `+` or `00`).
+pub fn parse_redis_i64(bytes: [u8]) -> i64 fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.NotInteger
+    }
+    let negative = bytes[0] == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= bytes.len() {
+        fail Error.NotInteger
+    }
+    if bytes[start] == '0' && (bytes.len() - start > 1 || negative) {
+        fail Error.NotInteger
+    }
+    for index in start..bytes.len() {
+        let byte = bytes[index]
+        if byte < '0' || byte > '9' {
+            fail Error.NotInteger
+        }
+    }
+    std.num.parse_i64_bytes(bytes) catch {
+        std.Malformed => fail Error.NotInteger,
+        std.Overflow => fail Error.NotInteger,
+    }
+}
+
+/// Formats an `i64` into ASCII decimal bytes.
+pub fn format_i64_bytes(number: i64) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(24)
+    buffer.push_i64(number)
+    buffer.into_vec()
+}
+
+/// Parses a Redis float string (rejecting leading/trailing whitespace, NaN, and disallowed infinities).
+pub fn parse_redis_f64(bytes: [u8], allow_infinity: bool) -> f64 fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.NotFloat
+    }
+    let first = bytes[0]
+    let last = bytes[bytes.len() - 1]
+    if std.text.is_ascii_space(first) || std.text.is_ascii_space(last) {
+        fail Error.NotFloat
+    }
+    for index in 0..bytes.len() {
+        if bytes[index] == '\0' {
+            fail Error.NotFloat
+        }
+    }
+    let text = std.bytes.to_str(bytes) catch {
+        std.Malformed => fail Error.NotFloat,
+    }
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "inf" || lower == "+inf" || lower == "infinity" || lower == "+infinity" {
+        if allow_infinity {
+            return std.f64.INFINITY
+        }
+        fail Error.NotFloat
+    }
+    if lower == "-inf" || lower == "-infinity" {
+        if allow_infinity {
+            return std.f64.NEG_INFINITY
+        }
+        fail Error.NotFloat
+    }
+    let parsed = std.num.parse_f64_bytes(bytes) catch {
+        std.Malformed => fail Error.NotFloat,
+    }
+    if parsed.is_nan() || (!allow_infinity && parsed.is_infinite()) {
+        fail Error.NotFloat
+    }
+    parsed
+}
+
+/// Formats a finite `f64` in compact Redis style (normalizing `-0` to `0`).
+pub fn format_redis_f64(value: f64) -> Vec<u8> {
+    if value == 0.0 {
+        return b"0"
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { b"inf" } else { b"-inf" }
+    }
+    let output = ""
+    std.text.push_f64_shortest_compact(mut output, value)
+    std.bytes.of_str(output)
+}
+
+/// Parses a Redis sorted-set score bound (`1.5`, `(1.5`, `-inf`, `+inf`).
+pub fn parse_score_bound(bytes: [u8]) -> ScoreBound fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.NotFloat
+    }
+    if bytes[0] == '(' {
+        let value = parse_redis_f64(bytes[1..bytes.len()], true)?
+        ScoreBound { value: value, exclusive: true }
+    } else {
+        let value = parse_redis_f64(bytes, true)?
+        ScoreBound { value: value, exclusive: false }
+    }
+}
+
+/// Returns `true` when `score` lies within `[minimum, maximum]` respecting exclusivity.
+pub fn score_in_bounds(score: f64, minimum: ScoreBound, maximum: ScoreBound) -> bool {
+    let above_minimum = if minimum.exclusive { score > minimum.value } else { score >= minimum.value }
+    let below_maximum = if maximum.exclusive { score < maximum.value } else { score <= maximum.value }
+    above_minimum && below_maximum
+}
+
+/// Computes the Longest Common Subsequence and contiguous match index ranges (exact Redis `LCS` DP).
+pub fn compute_lcs(first: [u8], second: [u8], min_match_len: u64) -> LcsResult {
+    let first_len = first.len()
+    let second_len = second.len()
+    let cols = second_len + 1
+    let table: Vec<u32> = Vec.filled((first_len + 1) * cols, 0)
+    for row in 1..=first_len {
+        let prev_row_off = (row - 1) * cols
+        let row_off = row * cols
+        let first_byte = first[row - 1]
+        for col in 1..=second_len {
+            if first_byte == second[col - 1] {
+                table[row_off + col] = table[prev_row_off + col - 1] + 1
+            } else {
+                let above = table[prev_row_off + col]
+                let left = table[row_off + col - 1]
+                table[row_off + col] = if above >= left { above } else { left }
+            }
+        }
+    }
+    let total_length = table[first_len * cols + second_len].to_u64()
+    let reversed: Vec<u8> = Vec.with_capacity(total_length)
+    let matches: Vec<LcsMatch> = []
+    let row = first_len
+    let col = second_len
+    let in_range = false
+    let a_start: u64 = 0
+    let a_end: u64 = 0
+    let b_start: u64 = 0
+    let b_end: u64 = 0
+    while row > 0 && col > 0 {
+        if first[row - 1] == second[col - 1] {
+            reversed.push(first[row - 1])
+            if !in_range {
+                in_range = true
+                a_end = row - 1
+                b_end = col - 1
+            }
+            a_start = row - 1
+            b_start = col - 1
+            row -= 1
+            col -= 1
+        } else {
+            if in_range {
+                let match_len = a_end - a_start + 1
+                if match_len >= min_match_len {
+                    matches.push(LcsMatch {
+                        first_start: a_start,
+                        first_end: a_end,
+                        second_start: b_start,
+                        second_end: b_end,
+                    })
+                }
+                in_range = false
+            }
+            let above = table[(row - 1) * cols + col]
+            let left = table[row * cols + col - 1]
+            if above >= left {
+                row -= 1
+            } else {
+                col -= 1
+            }
+        }
+    }
+    if in_range {
+        let match_len = a_end - a_start + 1
+        if match_len >= min_match_len {
+            matches.push(LcsMatch {
+                first_start: a_start,
+                first_end: a_end,
+                second_start: b_start,
+                second_end: b_end,
+            })
+        }
+    }
+    reversed.reverse()
+    LcsResult { subsequence: move reversed, matches: move matches, total_length: total_length }
+}

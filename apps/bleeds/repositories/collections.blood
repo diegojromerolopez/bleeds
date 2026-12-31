@@ -173,13 +173,6 @@ priv fn put_zset(
 // List Operations
 // ---------------------------------------------------------------------------
 
-/// Which end of a Redis list an operation targets.
-@derive(Copy, Eq, Show)
-pub enum ListSide {
-    Left
-    Right
-}
-
 /// Options controlling `LPUSH`/`RPUSH`/`LPUSHX`/`RPUSHX`.
 @derive(Copy, Eq)
 pub struct ListPushOptions {
@@ -409,13 +402,6 @@ pub fn list_rem(
     removed.to_i64()
 }
 
-/// Placement relative to a pivot in `LINSERT`.
-@derive(Copy, Eq, Show)
-pub enum InsertPlacement {
-    Before
-    After
-}
-
 /// Inserts `element` before or after the first occurrence of `pivot`.
 /// Returns new list length, `0` if key missing, or `-1` if pivot not found.
 pub fn list_insert(
@@ -538,14 +524,6 @@ pub fn list_move(
 // ---------------------------------------------------------------------------
 // Hash Operations
 // ---------------------------------------------------------------------------
-
-/// Projection for reading a Redis hash (`HKEYS`, `HVALS`, `HGETALL`).
-@derive(Copy, Eq, Show)
-pub enum HashProjection {
-    KeysOnly
-    ValuesOnly
-    KeysAndValues
-}
 
 /// Sets one or more field/value pairs in a hash; returns count of newly created fields.
 pub fn hash_set(
@@ -740,14 +718,6 @@ pub fn hash_incr_by_float(
 // ---------------------------------------------------------------------------
 // Set Operations
 // ---------------------------------------------------------------------------
-
-/// Set algebra operation kind (`SUNION`, `SINTER`, `SDIFF`).
-@derive(Copy, Eq, Show)
-pub enum SetOperation {
-    Union
-    Intersection
-    Difference
-}
 
 /// Adds `items` to a set; returns count of newly added members.
 /// Only touches the WATCH revision when at least one new member is added.
@@ -1013,18 +983,6 @@ pub fn zset_sorted_entries(
     }
 }
 
-/// Valid conditional update rule for `ZADD` — makes conflicting flag combinations unrepresentable.
-@derive(Copy, Eq, Show)
-pub enum ZAddCondition {
-    Always
-    IfAbsent
-    IfPresent
-    IfGreater
-    IfLess
-    IfPresentAndGreater
-    IfPresentAndLess
-}
-
 /// Options for `ZADD`.
 @derive(Copy, Eq)
 pub struct ZAddOptions {
@@ -1160,30 +1118,4 @@ pub fn zset_card(
         .ZSet(scores) => scores.len().to_i64(),
         _ => fail Error.WrongType,
     }
-}
-
-/// Score bound parsed from Redis `ZRANGEBYSCORE` / `ZCOUNT` syntax (`1.5`, `(1.5`, `-inf`, `+inf`).
-@derive(Copy, Eq)
-pub struct ScoreBound {
-    pub value: f64
-    pub exclusive: bool
-}
-
-pub fn parse_score_bound(bytes: [u8]) -> ScoreBound fails { Error } {
-    if bytes.len() == 0 {
-        fail Error.NotFloat
-    }
-    if bytes[0] == '(' {
-        let value = parse_redis_f64(bytes[1..bytes.len()], true)?
-        ScoreBound { value: value, exclusive: true }
-    } else {
-        let value = parse_redis_f64(bytes, true)?
-        ScoreBound { value: value, exclusive: false }
-    }
-}
-
-pub fn score_in_bounds(score: f64, minimum: ScoreBound, maximum: ScoreBound) -> bool {
-    let above_minimum = if minimum.exclusive { score > minimum.value } else { score >= minimum.value }
-    let below_maximum = if maximum.exclusive { score < maximum.value } else { score <= maximum.value }
-    above_minimum && below_maximum
 }

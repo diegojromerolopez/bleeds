@@ -37,10 +37,3 @@ test "increment_by detects 64-bit overflow and preserves TTL" {
         assert pttl_ms(mut store, 0, b"counter") == 50_000
     }
 }
-
-test "Error implements Show with canonical Redis wire messages" {
-    let wrong_type = Error.WrongType
-    let overflow = Error.IntegerOverflow
-    assert "$wrong_type" == "WRONGTYPE Operation against a key holding the wrong kind of value"
-    assert "$overflow" == "ERR increment or decrement would overflow"
-}

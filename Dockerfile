@@ -15,7 +15,8 @@ RUN curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_V
 ENV PATH="/root/.blood/bin:${PATH}"
 
 WORKDIR /build
-COPY package.blood blood-lint.json *.blood ./
+COPY workspace.blood blood-lint.json ./
+COPY apps ./apps
 
 RUN mkdir -p /build/bin && blood check && blood build bleeds.main -o /build/bin/bleeds
 
