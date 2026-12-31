@@ -1,0 +1,950 @@
+/// Command handlers for all 14 Redis Stream & Consumer Group commands.
+namespace bleeds
+
+/// Serializes one `StreamEntry` into a RESP reply `[id, [field, val, ...]]`.
+pub fn format_stream_entry_reply(entry: StreamEntry) -> Reply {
+    let flat: Vec<Reply> = Vec.with_capacity(entry.fields.len() * 2)
+    for pair in entry.fields {
+        flat.push(.BulkBytes(pair.0.clone()))
+        flat.push(.BulkBytes(pair.1.clone()))
+    }
+    .Array([.BulkBytes(format_stream_id(entry.id)), .Array(move flat)])
+}
+
+/// Serializes a list of `(key, entries)` pairs for `XREAD` / `XREADGROUP`.
+pub fn format_xread_reply(streams: [(Vec<u8>, Vec<StreamEntry>)], protocol_version: u8) -> Reply {
+    if protocol_version >= 3 {
+        let pairs: Vec<(Reply, Reply)> = []
+        for item in streams {
+            let entry_replies: Vec<Reply> = [format_stream_entry_reply(e) for e in item.1]
+            pairs.push((.BulkBytes(item.0.clone()), .Array(move entry_replies)))
+        }
+        .Map(move pairs)
+    } else {
+        let rows: Vec<Reply> = []
+        for item in streams {
+            let entry_replies: Vec<Reply> = [format_stream_entry_reply(e) for e in item.1]
+            rows.push(.Array([.BulkBytes(item.0.clone()), .Array(move entry_replies)]))
+        }
+        .Array(move rows)
+    }
+}
+
+/// Parses `[MAXLEN|MINID [= | ~] threshold [LIMIT count]]` starting at `index`.
+priv fn parse_trim_options(
+    arguments: [Vec<u8>],
+    mut index: u64,
+) -> StreamTrim fails { Error } {
+    let kind = upper_ascii(arguments[index])
+    if kind != "MAXLEN" && kind != "MINID" {
+        fail Error.SyntaxError
+    }
+    index += 1
+    let approx = false
+    if index < arguments.len() {
+        let modifier = arguments[index]
+        if modifier.len() == 1 && (modifier[0] == '=' || modifier[0] == '~') {
+            approx = modifier[0] == '~'
+            index += 1
+        }
+    }
+    if index >= arguments.len() { fail Error.SyntaxError }
+    let threshold_arg = arguments[index]
+    index += 1
+    let limit: Option<u64> = .None
+    if index < arguments.len() && upper_ascii(arguments[index]) == "LIMIT" {
+        if !approx || index + 1 >= arguments.len() { fail Error.SyntaxError }
+        let raw_lim = parse_redis_i64(arguments[index + 1])?
+        if raw_lim < 0 { fail Error.OutOfRange }
+        limit = if raw_lim == 0 { .None } else { .Some(raw_lim.to_u64()) }
+        index += 2
+    }
+    if kind == "MAXLEN" {
+        let raw = parse_redis_i64(threshold_arg)?
+        if raw < 0 { fail Error.OutOfRange }
+        StreamTrim.MaxLen { threshold: raw.to_u64(), approx: approx, limit: limit }
+    } else {
+        let id = parse_stream_id_default(threshold_arg, 0)?
+        StreamTrim.MinId { threshold: id, approx: approx, limit: limit }
+    }
+}
+
+/// Dispatches all 14 Stream commands (`XADD`, `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`,
+/// `XREAD`, `XGROUP`, `XREADGROUP`, `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO`).
+pub fn handle_stream(
+    mut store: Store,
+    session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let database = session.selected_database
+    let argument_count = arguments.len()
+    match name {
+        "XADD" => {
+            if argument_count < 5 { return wrong_arity("xadd") }
+            let no_mkstream = false
+            let trim = StreamTrim.None
+            let index: u64 = 2
+            while index < argument_count {
+                let token = upper_ascii(arguments[index])
+                if token == "NOMKSTREAM" {
+                    no_mkstream = true
+                    index += 1
+                } else if token == "MAXLEN" || token == "MINID" {
+                    trim = parse_trim_options(arguments, mut index)?
+                } else {
+                    break
+                }
+            }
+            if index >= argument_count { return wrong_arity("xadd") }
+            let id_arg = arguments[index]
+            index += 1
+            let remaining = argument_count - index
+            if remaining == 0 || remaining % 2 != 0 {
+                return wrong_arity("xadd")
+            }
+            let fields: Vec<(Vec<u8>, Vec<u8>)> = []
+            while index + 1 < argument_count {
+                fields.push((arguments[index].clone(), arguments[index + 1].clone()))
+                index += 2
+            }
+            match stream_add(mut store, database, arguments[1], id_arg, fields, no_mkstream, trim)? {
+                .Some(id) => {
+                    notify_keyspace_event(mut store, database, 't', "xadd", arguments[1])
+                    record_mutation(database, arguments)
+                    CommandOutcome.keep_open(.BulkBytes(format_stream_id(id)))
+                },
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "XLEN" => {
+            if argument_count != 2 { return wrong_arity("xlen") }
+            integer_outcome(stream_len(mut store, database, arguments[1])?)
+        },
+        "XRANGE" | "XREVRANGE" => {
+            if argument_count != 4 && argument_count != 6 { return wrong_arity(lower_ascii(arguments[0])) }
+            let reverse = name == "XREVRANGE"
+            let count: Option<u64> = if argument_count == 6 {
+                if upper_ascii(arguments[4]) != "COUNT" { fail Error.SyntaxError }
+                let raw = parse_redis_i64(arguments[5])?
+                if raw < 0 { return CommandOutcome.keep_open(.Array([])) }
+                .Some(raw.to_u64())
+            } else {
+                .None
+            }
+            let min_bound = parse_stream_range_bound(if reverse { arguments[3] } else { arguments[2] }, false)?
+            let max_bound = parse_stream_range_bound(if reverse { arguments[2] } else { arguments[3] }, true)?
+            let entries = stream_range(mut store, database, arguments[1], min_bound, max_bound, reverse, count)?
+            CommandOutcome.keep_open(.Array([format_stream_entry_reply(e) for e in entries]))
+        },
+        "XDEL" => {
+            if argument_count < 3 { return wrong_arity("xdel") }
+            let ids: Vec<StreamId> = []
+            for idx in 2..argument_count {
+                ids.push(parse_stream_id_default(arguments[idx], 0)?)
+            }
+            let removed = stream_del(mut store, database, arguments[1], ids)?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "XTRIM" => {
+            if argument_count < 4 { return wrong_arity("xtrim") }
+            let index: u64 = 2
+            let trim = parse_trim_options(arguments, mut index)?
+            if index != argument_count { fail Error.SyntaxError }
+            let removed = stream_trim(mut store, database, arguments[1], trim)?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "XREAD" => handle_xread(mut store, session, arguments)?,
+        "XGROUP" => handle_xgroup(mut store, database, arguments)?,
+        "XREADGROUP" => handle_xreadgroup(mut store, session, arguments)?,
+        "XACK" => handle_xack(mut store, database, arguments)?,
+        "XPENDING" => handle_xpending(mut store, database, arguments)?,
+        "XCLAIM" => handle_xclaim(mut store, database, arguments)?,
+        "XAUTOCLAIM" => handle_xautoclaim(mut store, database, arguments)?,
+        "XINFO" => handle_xinfo(mut store, database, arguments)?,
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+priv fn handle_xread(
+    mut store: Store,
+    session: ClientSession,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    let database = session.selected_database
+    let argument_count = arguments.len()
+    if argument_count < 4 { return wrong_arity("xread") }
+    let count: Option<u64> = .None
+    let block_ms: Option<i64> = .None
+    let index: u64 = 1
+    while index < argument_count {
+        let token = upper_ascii(arguments[index])
+        if token == "COUNT" && index + 1 < argument_count {
+            let raw = parse_redis_i64(arguments[index + 1])?
+            if raw < 0 { fail Error.OutOfRange }
+            count = .Some(raw.to_u64())
+            index += 2
+        } else if token == "BLOCK" && index + 1 < argument_count {
+            let raw = parse_redis_i64(arguments[index + 1])?
+            if raw < 0 { return error_outcome("ERR timeout is negative") }
+            block_ms = .Some(raw)
+            index += 2
+        } else if token == "STREAMS" {
+            index += 1
+            break
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    let remaining = argument_count - index
+    if remaining == 0 || remaining % 2 != 0 {
+        return error_outcome("ERR Unbalanced 'xread' list of streams: for each stream key an ID or '$' must be specified.")
+    }
+    let half = remaining / 2
+    let keys: Vec<Vec<u8>> = [arguments[index + i].clone() for i in 0..half]
+    let ids: Vec<StreamId> = Vec.with_capacity(half)
+    for i in 0..half {
+        let id_arg = arguments[index + half + i]
+        if id_arg.len() == 1 && id_arg[0] == '$' {
+            ids.push(stream_last_id(mut store, database, keys[i])?)
+        } else if id_arg.len() == 1 && id_arg[0] == '+' {
+            ids.push(stream_last_id(mut store, database, keys[i])?)
+        } else {
+            ids.push(parse_stream_id_default(id_arg, 0)?)
+        }
+    }
+    let results = stream_read_multi(mut store, database, keys, ids, count)?
+    if results.len() > 0 {
+        return CommandOutcome.keep_open(format_xread_reply(results, session.protocol_version))
+    }
+    if block_ms is .Some(ms) && !session.executing_multi {
+        let deadline: Option<i64> = if ms == 0 {
+            .None
+        } else {
+            .Some(std.i64.checked_add(current_time_ms(), ms) catch { std.Overflow => std.i64.MAX })
+        }
+        return CommandOutcome.block(BlockedRequest {
+            database: database,
+            deadline_ms: deadline,
+            op: .StreamRead { keys: move keys, ids: move ids, count: count },
+        })
+    }
+    CommandOutcome.keep_open(.NullArray)
+}
+
+priv fn handle_xgroup(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 2 { return wrong_arity("xgroup") }
+    let sub = upper_ascii(arguments[1])
+    match sub {
+        "HELP" => CommandOutcome.keep_open(.Array([
+            .BulkString("XGROUP CREATE <key> <groupname> <id|$> [MKSTREAM] [ENTRIESREAD <n>]"),
+            .BulkString("XGROUP SETID <key> <groupname> <id|$> [ENTRIESREAD <n>]"),
+            .BulkString("XGROUP DESTROY <key> <groupname>"),
+            .BulkString("XGROUP CREATECONSUMER <key> <groupname> <consumername>"),
+            .BulkString("XGROUP DELCONSUMER <key> <groupname> <consumername>"),
+        ])),
+        "CREATE" => {
+            if argument_count < 5 { return wrong_arity("xgroup|create") }
+            let key = arguments[2]
+            let group_name = arguments[3]
+            let id_arg = arguments[4]
+            let mkstream = false
+            let entries_read: Option<u64> = .None
+            let idx: u64 = 5
+            while idx < argument_count {
+                let opt = upper_ascii(arguments[idx])
+                if opt == "MKSTREAM" {
+                    mkstream = true
+                    idx += 1
+                } else if opt == "ENTRIESREAD" && idx + 1 < argument_count {
+                    let raw = parse_redis_i64(arguments[idx + 1])?
+                    if raw < -1 { return error_outcome("ERR value for ENTRIESREAD must be positive or -1") }
+                    entries_read = if raw < 0 { .None } else { .Some(raw.to_u64()) }
+                    idx += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let loaded = take_stream(mut store, database, key)?
+            let (stream, expire_at) = match move loaded {
+                .Some(pair) => pair,
+                .None => {
+                    if !mkstream {
+                        return error_outcome("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.")
+                    }
+                    (StreamData.new(), Option<i64>.None)
+                },
+            }
+            if find_group_index(stream, group_name) is .Some(_) {
+                put_stream(mut store, database, key, move stream, expire_at, false)
+                fail Error.BusyGroup
+            }
+            let last_id = if id_arg.len() == 1 && id_arg[0] == '$' {
+                stream.last_id
+            } else {
+                parse_stream_id_default(id_arg, 0) catch {
+                    error => {
+                        put_stream(mut store, database, key, move stream, expire_at, false)
+                        fail error
+                    },
+                }
+            }
+            stream.groups.push(ConsumerGroup {
+                name: group_name.clone(),
+                last_delivered_id: last_id,
+                entries_read: entries_read,
+                consumers: Map.new(),
+                pel: [],
+            })
+            put_stream(mut store, database, key, move stream, expire_at, true)
+            notify_keyspace_event(mut store, database, 't', "xgroup-create", key)
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
+        "SETID" => {
+            if argument_count < 5 { return wrong_arity("xgroup|setid") }
+            let key = arguments[2]
+            let group_name = arguments[3]
+            let id_arg = arguments[4]
+            let .Some((stream, expire_at)) = take_stream(mut store, database, key)? else {
+                fail Error.NoGroup
+            }
+            let .Some(g_idx) = find_group_index(stream, group_name) else {
+                put_stream(mut store, database, key, move stream, expire_at, false)
+                fail Error.NoGroup
+            }
+            let new_id = if id_arg.len() == 1 && id_arg[0] == '$' {
+                stream.last_id
+            } else {
+                parse_stream_id_default(id_arg, 0) catch {
+                    error => {
+                        put_stream(mut store, database, key, move stream, expire_at, false)
+                        fail error
+                    },
+                }
+            }
+            stream.groups[g_idx].last_delivered_id = new_id
+            put_stream(mut store, database, key, move stream, expire_at, true)
+            notify_keyspace_event(mut store, database, 't', "xgroup-create", key)
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
+        "DESTROY" => {
+            if argument_count != 4 { return wrong_arity("xgroup|destroy") }
+            let key = arguments[2]
+            let group_name = arguments[3]
+            let .Some((stream, expire_at)) = take_stream(mut store, database, key)? else {
+                return integer_outcome(0)
+            }
+            let .Some(g_idx) = find_group_index(stream, group_name) else {
+                put_stream(mut store, database, key, move stream, expire_at, false)
+                return integer_outcome(0)
+            }
+            let _ = g_idx
+            stream.groups.retain { g => !g.name.view_of().eq(group_name) }
+            put_stream(mut store, database, key, move stream, expire_at, true)
+            record_mutation(database, arguments)
+            integer_outcome(1)
+        },
+        "CREATECONSUMER" => {
+            if argument_count != 5 { return wrong_arity("xgroup|createconsumer") }
+            let key = arguments[2]
+            let group_name = arguments[3]
+            let consumer = arguments[4]
+            let .Some((stream, expire_at)) = take_stream(mut store, database, key)? else {
+                fail Error.NoGroup
+            }
+            let .Some(g_idx) = find_group_index(stream, group_name) else {
+                put_stream(mut store, database, key, move stream, expire_at, false)
+                fail Error.NoGroup
+            }
+            let created: i64 = if stream.groups[g_idx].consumers.contains(consumer) {
+                0
+            } else {
+                stream.groups[g_idx].consumers.insert(consumer.clone(), current_time_ms())
+                1
+            }
+            put_stream(mut store, database, key, move stream, expire_at, created > 0)
+            if created > 0 {
+                notify_keyspace_event(mut store, database, 't', "xgroup-createconsumer", key)
+                record_mutation(database, arguments)
+            }
+            integer_outcome(created)
+        },
+        "DELCONSUMER" => {
+            if argument_count != 5 { return wrong_arity("xgroup|delconsumer") }
+            let key = arguments[2]
+            let group_name = arguments[3]
+            let consumer = arguments[4]
+            let .Some((stream, expire_at)) = take_stream(mut store, database, key)? else {
+                fail Error.NoGroup
+            }
+            let .Some(g_idx) = find_group_index(stream, group_name) else {
+                put_stream(mut store, database, key, move stream, expire_at, false)
+                fail Error.NoGroup
+            }
+            let existed = stream.groups[g_idx].consumers.remove(consumer.clone()) is .Some(_)
+            let before = stream.groups[g_idx].pel.len()
+            stream.groups[g_idx].pel.retain { item => !item.consumer.view_of().eq(consumer) }
+            let removed = (before - stream.groups[g_idx].pel.len()).to_i64()
+            put_stream(mut store, database, key, move stream, expire_at, existed)
+            if existed {
+                notify_keyspace_event(mut store, database, 't', "xgroup-delconsumer", key)
+                record_mutation(database, arguments)
+            }
+            integer_outcome(removed)
+        },
+        _ => error_outcome("ERR unknown subcommand '$sub'"),
+    }
+}
+
+priv fn handle_xreadgroup(
+    mut store: Store,
+    session: ClientSession,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let database = session.selected_database
+    let argument_count = arguments.len()
+    if argument_count < 7 { return wrong_arity("xreadgroup") }
+    if upper_ascii(arguments[1]) != "GROUP" { fail Error.SyntaxError }
+    let group_name = arguments[2]
+    let consumer_name = arguments[3]
+    let count: Option<u64> = .None
+    let block_ms: Option<i64> = .None
+    let no_ack = false
+    let index: u64 = 4
+    while index < argument_count {
+        let token = upper_ascii(arguments[index])
+        if token == "COUNT" && index + 1 < argument_count {
+            let raw = parse_redis_i64(arguments[index + 1])?
+            if raw < 0 { fail Error.OutOfRange }
+            count = .Some(raw.to_u64())
+            index += 2
+        } else if token == "BLOCK" && index + 1 < argument_count {
+            let raw = parse_redis_i64(arguments[index + 1])?
+            if raw < 0 { return error_outcome("ERR timeout is negative") }
+            block_ms = .Some(raw)
+            index += 2
+        } else if token == "NOACK" {
+            no_ack = true
+            index += 1
+        } else if token == "STREAMS" {
+            index += 1
+            break
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    let remaining = argument_count - index
+    if remaining == 0 || remaining % 2 != 0 {
+        return error_outcome("ERR Unbalanced 'xreadgroup' list of streams: for each stream key an ID or '>' must be specified.")
+    }
+    let half = remaining / 2
+    let keys: Vec<Vec<u8>> = [arguments[index + i].clone() for i in 0..half]
+    let all_new = for i in 0..half {
+        let id_arg = arguments[index + half + i]
+        if !(id_arg.len() == 1 && id_arg[0] == '>') {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_new {
+        let results = stream_read_group_new(mut store, database, group_name, consumer_name, keys, count, no_ack)?
+        if results.len() > 0 {
+            record_mutation(database, arguments)
+            return CommandOutcome.keep_open(format_xread_reply(results, session.protocol_version))
+        }
+        if block_ms is .Some(ms) && !session.executing_multi {
+            let deadline: Option<i64> = if ms == 0 {
+                .None
+            } else {
+                .Some(std.i64.checked_add(current_time_ms(), ms) catch { std.Overflow => std.i64.MAX })
+            }
+            return CommandOutcome.block(BlockedRequest {
+                database: database,
+                deadline_ms: deadline,
+                op: .StreamReadGroup {
+                    group: group_name.clone(),
+                    consumer: consumer_name.clone(),
+                    keys: move keys,
+                    count: count,
+                    no_ack: no_ack,
+                },
+            })
+        }
+        return CommandOutcome.keep_open(.NullArray)
+    }
+    // Reading pending history (ID != '>') for each stream.
+    let output: Vec<(Vec<u8>, Vec<StreamEntry>)> = []
+    for i in 0..half {
+        let key = keys[i]
+        let min_id = parse_stream_id_default(arguments[index + half + i], 0)?
+        let .Some((stream, expire_at)) = take_stream(mut store, database, key)? else {
+            fail Error.NoGroup
+        }
+        let .Some(g_idx) = find_group_index(stream, group_name) else {
+            put_stream(mut store, database, key, move stream, expire_at, false)
+            fail Error.NoGroup
+        }
+        stream.groups[g_idx].consumers.insert(consumer_name.clone(), current_time_ms())
+        let matched: Vec<StreamEntry> = []
+        for pel_entry in stream.groups[g_idx].pel {
+            if !pel_entry.consumer.view_of().eq(consumer_name) { continue }
+            if compare_stream_ids(pel_entry.id, min_id) != .Greater { continue }
+            for stream_entry in stream.entries {
+                if stream_entry.id == pel_entry.id {
+                    matched.push(stream_entry.clone())
+                    break
+                }
+            }
+            if count is .Some(limit) && matched.len() >= limit { break }
+        }
+        put_stream(mut store, database, key, move stream, expire_at, false)
+        output.push((key.clone(), move matched))
+    }
+    CommandOutcome.keep_open(format_xread_reply(output, session.protocol_version))
+}
+
+priv fn handle_xack(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    if arguments.len() < 4 { return wrong_arity("xack") }
+    let ids: Vec<StreamId> = []
+    for idx in 3..arguments.len() {
+        ids.push(parse_stream_id_default(arguments[idx], 0)?)
+    }
+    let .Some((stream, expire_at)) = take_stream(mut store, database, arguments[1])? else {
+        return integer_outcome(0)
+    }
+    let .Some(g_idx) = find_group_index(stream, arguments[2]) else {
+        put_stream(mut store, database, arguments[1], move stream, expire_at, false)
+        return integer_outcome(0)
+    }
+    let before = stream.groups[g_idx].pel.len()
+    stream.groups[g_idx].pel.retain { item =>
+        let acked = for target in ids {
+            if item.id == target { break true }
+        } else {
+            false
+        }
+        !acked
+    }
+    let removed = (before - stream.groups[g_idx].pel.len()).to_i64()
+    put_stream(mut store, database, arguments[1], move stream, expire_at, removed > 0)
+    if removed > 0 { record_mutation(database, arguments) }
+    integer_outcome(removed)
+}
+
+priv fn handle_xpending(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 3 { return wrong_arity("xpending") }
+    if !ensure_live(mut store, database, arguments[1]) { fail Error.NoGroup }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(arguments[1]) else {
+        fail Error.NoGroup
+    }
+    let stream = match store.databases[database].entries.values_view()[index].value {
+        .Stream(data) => data,
+        _ => fail Error.WrongType,
+    }
+    let .Some(g_idx) = find_group_index(stream, arguments[2]) else {
+        fail Error.NoGroup
+    }
+    let group = stream.groups[g_idx]
+    if argument_count == 3 {
+        let total = group.pel.len().to_i64()
+        if total == 0 {
+            return CommandOutcome.keep_open(.Array([.Integer(0), .NullBulk, .NullBulk, .NullArray]))
+        }
+        let min_id = group.pel[0].id
+        let max_id = group.pel[0].id
+        let per_consumer: Map<Vec<u8>, i64> = Map.new()
+        for item in group.pel {
+            if compare_stream_ids(item.id, min_id) == .Less { min_id = item.id }
+            if compare_stream_ids(item.id, max_id) == .Greater { max_id = item.id }
+            let prev = per_consumer.get_cloned(item.consumer) ?? 0
+            per_consumer.insert(item.consumer.clone(), prev + 1)
+        }
+        let consumer_rows: Vec<Reply> = []
+        let c_keys = per_consumer.keys_view()
+        let c_vals = per_consumer.values_view()
+        for i in 0..c_keys.len() {
+            consumer_rows.push(.Array([.BulkBytes(c_keys[i].clone()), .BulkBytes(format_i64_bytes(c_vals[i]))]))
+        }
+        return CommandOutcome.keep_open(.Array([
+            .Integer(total),
+            .BulkBytes(format_stream_id(min_id)),
+            .BulkBytes(format_stream_id(max_id)),
+            .Array(move consumer_rows),
+        ]))
+    }
+    let idx: u64 = 3
+    let min_idle_ms: Option<i64> = .None
+    if upper_ascii(arguments[idx]) == "IDLE" {
+        if idx + 1 >= argument_count { fail Error.SyntaxError }
+        min_idle_ms = .Some(parse_redis_i64(arguments[idx + 1])?)
+        idx += 2
+    }
+    if idx + 3 > argument_count || idx + 4 < argument_count { fail Error.SyntaxError }
+    let min_bound = parse_stream_range_bound(arguments[idx], false)?
+    let max_bound = parse_stream_range_bound(arguments[idx + 1], true)?
+    let raw_count = parse_redis_i64(arguments[idx + 2])?
+    let consumer_filter: Option<Vec<u8>> = if idx + 3 < argument_count { .Some(arguments[idx + 3].clone()) } else { .None }
+    if raw_count <= 0 { return CommandOutcome.keep_open(.Array([])) }
+    let limit = raw_count.to_u64()
+    let now_ms = current_time_ms()
+    let rows: Vec<Reply> = []
+    for item in group.pel {
+        if !stream_id_in_bounds(item.id, min_bound, max_bound) { continue }
+        if consumer_filter is .Some(expected) && !item.consumer.view_of().eq(expected) { continue }
+        let idle = if now_ms > item.delivery_time_ms { now_ms - item.delivery_time_ms } else { 0 }
+        if min_idle_ms is .Some(req_idle) && idle < req_idle { continue }
+        rows.push(.Array([
+            .BulkBytes(format_stream_id(item.id)),
+            .BulkBytes(item.consumer.clone()),
+            .Integer(idle),
+            .Integer(item.delivery_count.to_i64()),
+        ]))
+        if rows.len() >= limit { break }
+    }
+    CommandOutcome.keep_open(.Array(move rows))
+}
+
+priv fn handle_xclaim(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 6 { return wrong_arity("xclaim") }
+    let key = arguments[1]
+    let group_name = arguments[2]
+    let consumer = arguments[3]
+    let min_idle = parse_redis_i64(arguments[4])?
+    let target_ids: Vec<StreamId> = []
+    let idx: u64 = 5
+    while idx < argument_count {
+        let up = upper_ascii(arguments[idx])
+        if up == "IDLE" || up == "TIME" || up == "RETRYCOUNT" || up == "FORCE" || up == "JUSTID" || up == "LASTID" {
+            break
+        }
+        target_ids.push(parse_stream_id_default(arguments[idx], 0)?)
+        idx += 1
+    }
+    let now_ms = current_time_ms()
+    let set_delivery_time: Option<i64> = .None
+    let set_retry: Option<u64> = .None
+    let force = false
+    let just_id = false
+    while idx < argument_count {
+        let opt = upper_ascii(arguments[idx])
+        if opt == "IDLE" && idx + 1 < argument_count {
+            let idle = parse_redis_i64(arguments[idx + 1])?
+            set_delivery_time = .Some(now_ms - idle)
+            idx += 2
+        } else if opt == "TIME" && idx + 1 < argument_count {
+            set_delivery_time = .Some(parse_redis_i64(arguments[idx + 1])?)
+            idx += 2
+        } else if opt == "RETRYCOUNT" && idx + 1 < argument_count {
+            let retry = parse_redis_i64(arguments[idx + 1])?
+            if retry < 0 { fail Error.OutOfRange }
+            set_retry = .Some(retry.to_u64())
+            idx += 2
+        } else if opt == "FORCE" {
+            force = true
+            idx += 1
+        } else if opt == "JUSTID" {
+            just_id = true
+            idx += 1
+        } else if opt == "LASTID" && idx + 1 < argument_count {
+            let _ = parse_stream_id_default(arguments[idx + 1], 0)?
+            idx += 2
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    let .Some((stream, expire_at)) = take_stream(mut store, database, key)? else { fail Error.NoGroup }
+    let .Some(g_idx) = find_group_index(stream, group_name) else {
+        put_stream(mut store, database, key, move stream, expire_at, false)
+        fail Error.NoGroup
+    }
+    let consumer_is_new = !stream.groups[g_idx].consumers.contains(consumer)
+    stream.groups[g_idx].consumers.insert(consumer.clone(), now_ms)
+    if consumer_is_new {
+        notify_keyspace_event(mut store, database, 't', "xgroup-createconsumer", key)
+    }
+    let claimed: Vec<Reply> = []
+    let new_time = set_delivery_time ?? now_ms
+    for target_id in target_ids {
+        let found_pel: Option<u64> = loop (p: u64 = 0) {
+            if p >= stream.groups[g_idx].pel.len() { break .None }
+            if stream.groups[g_idx].pel[p].id == target_id { break .Some(p) }
+            continue(p + 1)
+        }
+        let did_claim = false
+        match found_pel {
+            .Some(p_idx) => {
+                let idle = now_ms - stream.groups[g_idx].pel[p_idx].delivery_time_ms
+                if idle >= min_idle {
+                    stream.groups[g_idx].pel[p_idx].consumer = consumer.clone()
+                    stream.groups[g_idx].pel[p_idx].delivery_time_ms = new_time
+                    stream.groups[g_idx].pel[p_idx].delivery_count = set_retry ?? (stream.groups[g_idx].pel[p_idx].delivery_count + 1)
+                    did_claim = true
+                }
+            },
+            .None => {
+                if force {
+                    let exists_in_stream = for e in stream.entries {
+                        if e.id == target_id { break true }
+                    } else {
+                        false
+                    }
+                    if exists_in_stream {
+                        stream.groups[g_idx].pel.push(PendingEntry {
+                            id: target_id,
+                            consumer: consumer.clone(),
+                            delivery_time_ms: new_time,
+                            delivery_count: set_retry ?? 1,
+                        })
+                        did_claim = true
+                    }
+                }
+            },
+        }
+        if did_claim {
+            if just_id {
+                claimed.push(.BulkBytes(format_stream_id(target_id)))
+            } else {
+                for e in stream.entries {
+                    if e.id == target_id {
+                        claimed.push(format_stream_entry_reply(e))
+                        break
+                    }
+                }
+            }
+        }
+    }
+    put_stream(mut store, database, key, move stream, expire_at, claimed.len() > 0)
+    if claimed.len() > 0 { record_mutation(database, arguments) }
+    CommandOutcome.keep_open(.Array(move claimed))
+}
+
+priv fn handle_xautoclaim(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 6 { return wrong_arity("xautoclaim") }
+    let key = arguments[1]
+    let group_name = arguments[2]
+    let consumer = arguments[3]
+    let min_idle = parse_redis_i64(arguments[4])?
+    let start_bound = parse_stream_range_bound(arguments[5], false)?
+    let count: u64 = 100
+    let just_id = false
+    let idx: u64 = 6
+    while idx < argument_count {
+        let opt = upper_ascii(arguments[idx])
+        if opt == "COUNT" && idx + 1 < argument_count {
+            let raw = parse_redis_i64(arguments[idx + 1])?
+            if raw <= 0 { return error_outcome("ERR COUNT must be > 0") }
+            count = raw.to_u64()
+            idx += 2
+        } else if opt == "JUSTID" {
+            just_id = true
+            idx += 1
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    let .Some((stream, expire_at)) = take_stream(mut store, database, key)? else { fail Error.NoGroup }
+    let .Some(g_idx) = find_group_index(stream, group_name) else {
+        put_stream(mut store, database, key, move stream, expire_at, false)
+        fail Error.NoGroup
+    }
+    let now_ms = current_time_ms()
+    let consumer_is_new = !stream.groups[g_idx].consumers.contains(consumer)
+    stream.groups[g_idx].consumers.insert(consumer.clone(), now_ms)
+    if consumer_is_new {
+        notify_keyspace_event(mut store, database, 't', "xgroup-createconsumer", key)
+    }
+    let claimed: Vec<Reply> = []
+    let deleted: Vec<Reply> = []
+    let next_id = STREAM_ID_ZERO
+    let keep_pel: Vec<PendingEntry> = []
+    let reached_limit = false
+    for p_idx in 0..stream.groups[g_idx].pel.len() {
+        let item = stream.groups[g_idx].pel[p_idx]
+        if reached_limit {
+            if next_id == STREAM_ID_ZERO {
+                next_id = item.id
+            }
+            keep_pel.push(item.clone())
+            continue
+        }
+        if !stream_id_in_bounds(item.id, start_bound, StreamBound { id: STREAM_ID_MAX, exclusive: false }) {
+            keep_pel.push(item.clone())
+            continue
+        }
+        let idle = now_ms - item.delivery_time_ms
+        if idle < min_idle {
+            keep_pel.push(item.clone())
+            continue
+        }
+        let found_entry: Option<StreamEntry> = loop (e_idx: u64 = 0) {
+            if e_idx >= stream.entries.len() { break .None }
+            if stream.entries[e_idx].id == item.id { break .Some(stream.entries[e_idx].clone()) }
+            continue(e_idx + 1)
+        }
+        match move found_entry {
+            .None => {
+                deleted.push(.BulkBytes(format_stream_id(item.id)))
+            },
+            .Some(entry) => {
+                keep_pel.push(PendingEntry {
+                    id: item.id,
+                    consumer: consumer.clone(),
+                    delivery_time_ms: now_ms,
+                    delivery_count: item.delivery_count + 1,
+                })
+                if just_id {
+                    claimed.push(.BulkBytes(format_stream_id(item.id)))
+                } else {
+                    claimed.push(format_stream_entry_reply(entry))
+                }
+                if claimed.len() >= count {
+                    reached_limit = true
+                }
+            },
+        }
+    }
+    stream.groups[g_idx].pel = move keep_pel
+    put_stream(mut store, database, key, move stream, expire_at, claimed.len() > 0 || deleted.len() > 0)
+    if claimed.len() > 0 { record_mutation(database, arguments) }
+    CommandOutcome.keep_open(.Array([
+        .BulkBytes(format_stream_id(next_id)),
+        .Array(move claimed),
+        .Array(move deleted),
+    ]))
+}
+
+priv fn handle_xinfo(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 2 { return wrong_arity("xinfo") }
+    let sub = upper_ascii(arguments[1])
+    if sub == "HELP" {
+        return CommandOutcome.keep_open(.Array([
+            .BulkString("XINFO STREAM <key> [FULL [COUNT <count>]]"),
+            .BulkString("XINFO GROUPS <key>"),
+            .BulkString("XINFO CONSUMERS <key> <groupname>"),
+        ]))
+    }
+    if argument_count < 3 { return wrong_arity("xinfo") }
+    if !ensure_live(mut store, database, arguments[2]) { fail Error.NoSuchKey }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(arguments[2]) else {
+        fail Error.NoSuchKey
+    }
+    let stream = match store.databases[database].entries.values_view()[index].value {
+        .Stream(data) => data,
+        _ => fail Error.WrongType,
+    }
+    match sub {
+        "STREAM" => {
+            let first_reply = if stream.entries.len() > 0 {
+                format_stream_entry_reply(stream.entries[0])
+            } else {
+                Reply.NullArray
+            }
+            let last_reply = if stream.entries.len() > 0 {
+                format_stream_entry_reply(stream.entries[stream.entries.len() - 1])
+            } else {
+                Reply.NullArray
+            }
+            let recorded_first = if stream.entries.len() > 0 {
+                stream.entries[0].id
+            } else {
+                STREAM_ID_ZERO
+            }
+            let radix_keys: i64 = if stream.entries.len() > 0 { 1 } else { 0 }
+            let radix_nodes: i64 = if stream.entries.len() > 0 { 2 } else { 1 }
+            CommandOutcome.keep_open(.Array([
+                .BulkString("length"), .Integer(stream.entries.len().to_i64()),
+                .BulkString("radix-tree-keys"), .Integer(radix_keys),
+                .BulkString("radix-tree-nodes"), .Integer(radix_nodes),
+                .BulkString("last-generated-id"), .BulkBytes(format_stream_id(stream.last_id)),
+                .BulkString("max-deleted-entry-id"), .BulkBytes(format_stream_id(stream.max_deleted_id)),
+                .BulkString("entries-added"), .Integer(stream.entries_added.to_i64()),
+                .BulkString("recorded-first-entry-id"), .BulkBytes(format_stream_id(recorded_first)),
+                .BulkString("groups"), .Integer(stream.groups.len().to_i64()),
+                .BulkString("first-entry"), move first_reply,
+                .BulkString("last-entry"), move last_reply,
+            ]))
+        },
+        "GROUPS" => {
+            let rows: Vec<Reply> = []
+            for group in stream.groups {
+                let entries_read_reply = match group.entries_read {
+                    .Some(n) => Reply.Integer(n.to_i64()),
+                    .None => Reply.NullBulk,
+                }
+                let lag_reply = match group.entries_read {
+                    .Some(n) => {
+                        let lag = if stream.entries_added >= n { (stream.entries_added - n).to_i64() } else { 0 }
+                        Reply.Integer(lag)
+                    },
+                    .None => Reply.NullBulk,
+                }
+                rows.push(.Array([
+                    .BulkString("name"), .BulkBytes(group.name.clone()),
+                    .BulkString("consumers"), .Integer(group.consumers.len().to_i64()),
+                    .BulkString("pending"), .Integer(group.pel.len().to_i64()),
+                    .BulkString("last-delivered-id"), .BulkBytes(format_stream_id(group.last_delivered_id)),
+                    .BulkString("entries-read"), move entries_read_reply,
+                    .BulkString("lag"), move lag_reply,
+                ]))
+            }
+            CommandOutcome.keep_open(.Array(move rows))
+        },
+        "CONSUMERS" => {
+            if argument_count != 4 { return wrong_arity("xinfo|consumers") }
+            let .Some(g_idx) = find_group_index(stream, arguments[3]) else { fail Error.NoGroup }
+            let group = stream.groups[g_idx]
+            let now_ms = current_time_ms()
+            let rows: Vec<Reply> = []
+            let c_names = group.consumers.keys_view()
+            let c_times = group.consumers.values_view()
+            for i in 0..c_names.len() {
+                let pending_count: i64 = 0
+                for p in group.pel {
+                    if p.consumer.view_of().eq(c_names[i]) { pending_count += 1 }
+                }
+                let idle = if now_ms > c_times[i] { now_ms - c_times[i] } else { 0 }
+                rows.push(.Array([
+                    .BulkString("name"), .BulkBytes(c_names[i].clone()),
+                    .BulkString("pending"), .Integer(pending_count),
+                    .BulkString("idle"), .Integer(idle),
+                ]))
+            }
+            CommandOutcome.keep_open(.Array(move rows))
+        },
+        _ => error_outcome("ERR unknown subcommand '$sub'"),
+    }
+}

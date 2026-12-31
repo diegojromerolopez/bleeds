@@ -13,11 +13,12 @@ priv const LISTENER_TOKEN: u64 = 9_223_372_036_854_775_808
 /// Maximum bytes read per socket readiness event.
 priv const READ_CHUNK_SIZE: u64 = 65_536
 
-/// Per-connection I/O buffers, session state, and close-after-flush flag.
+/// Per-connection I/O buffers, session state, optional active blocking request, and close flag.
 pub struct Connection {
     pub inbox: std.bytes.Bytes
     pub outbox: std.bytes.Bytes
     pub session: ClientSession
+    pub blocked: Option<BlockedRequest>
     pub close_after_flush: bool
 }
 
@@ -26,18 +27,20 @@ pub fn Connection.new() -> Connection {
         inbox: std.bytes.Bytes.with_capacity(4096),
         outbox: std.bytes.Bytes.with_capacity(4096),
         session: ClientSession.new(),
+        blocked: .None,
         close_after_flush: false,
     }
 }
 
-/// Live server state holding the Redis store and active client connections keyed by descriptor.
+/// Live server state holding the Redis store, active client connections, and FIFO blocked queue.
 pub struct Server {
     pub store: Store
     pub connections: Map<i32, Connection>
+    pub blocked_clients: Vec<i32>
 }
 
 pub fn Server.new(move store: Store) -> Server {
-    Server { store: move store, connections: Map.new() }
+    Server { store: move store, connections: Map.new(), blocked_clients: [] }
 }
 
 @derive(Copy, Eq)
@@ -103,40 +106,229 @@ priv fn write_from_outbox(fd: i32, outbox: std.bytes.Bytes, from: u64) -> Socket
     result
 }
 
-/// Processes all complete pipelined RESP commands currently buffered in `connection.inbox`.
-/// Stops immediately on `QUIT` or a fatal RESP protocol error (matching Redis semantics).
-priv fn process_inbox(mut store: Store, mut connection: Connection) needs { std.sys.Clock, Journal } {
-    loop {
-        if connection.close_after_flush {
+/// Processes one complete RESP command from `connection.inbox` and returns `true` if more commands
+/// may remain in `connection.inbox`. Stopping after each command when blocked clients exist preserves
+/// strict FIFO unblock fairness across pipelined commands (e.g. `LPUSH k 1` followed by `BLPOP k 0`).
+priv fn process_inbox_step(mut store: Store, mut connection: Connection) -> bool needs { std.sys.Clock, Journal } {
+    if connection.close_after_flush {
+        connection.inbox.clear()
+        return false
+    }
+    if connection.blocked is .Some(_) {
+        return false
+    }
+    let decoded = decode_command(connection.inbox)
+    match move decoded {
+        .Incomplete => false,
+        .Ignored { consumed } => {
+            connection.inbox.consume(consumed)
+            connection.inbox.len() > 0
+        },
+        .ProtocolError(message) => {
+            encode_reply_for_version(mut connection.outbox, .Error(message), connection.session.protocol_version)
             connection.inbox.clear()
-            break
-        }
-        let decoded = decode_command(connection.inbox)
-        match move decoded {
-            .Incomplete => break,
-            .Ignored { consumed } => {
-                connection.inbox.consume(consumed)
-                continue
-            },
-            .ProtocolError(message) => {
-                encode_reply(mut connection.outbox, .Error(message))
+            connection.close_after_flush = true
+            false
+        },
+        .Complete { command, consumed } => {
+            connection.inbox.consume(consumed)
+            let outcome = dispatch_command(mut store, mut connection.session, move command)
+            let proto = connection.session.protocol_version
+            for extra in outcome.extra_replies {
+                encode_reply_for_version(mut connection.outbox, extra, proto)
+            }
+            encode_reply_for_version(mut connection.outbox, outcome.reply, proto)
+            if move outcome.blocked is .Some(request) {
+                connection.blocked = .Some(move request)
+                return false
+            }
+            if outcome.should_close {
                 connection.inbox.clear()
                 connection.close_after_flush = true
-                break
-            },
-            .Complete { command, consumed } => {
-                connection.inbox.consume(consumed)
-                let outcome = dispatch_command(mut store, mut connection.session, move command)
-                encode_reply(mut connection.outbox, outcome.reply)
-                if outcome.should_close {
-                    connection.inbox.clear()
-                    connection.close_after_flush = true
-                    break
-                }
-                continue
-            },
+                return false
+            }
+            connection.inbox.len() > 0
+        },
+    }
+}
+
+/// Processes all pipelined commands buffered in `connection.inbox`, yielding immediately if blocked
+/// clients are waiting so `wake_blocked_clients` preserves FIFO fairness.
+priv fn process_inbox(mut store: Store, mut connection: Connection) needs { std.sys.Clock, Journal } {
+    loop {
+        let more = process_inbox_step(mut store, mut connection)
+        if !more || store.blocked_client_ids.len() > 0 {
+            break
         }
     }
+}
+
+/// Removes `fd` from `server.blocked_clients` and `store.blocked_client_ids`.
+priv fn remove_blocked_fd(mut server: Server, fd: i32) {
+    server.blocked_clients.retain { item => item != fd }
+    let _ = server.store.blocked_client_ids.remove(fd)
+}
+
+/// Processes any `CLIENT UNBLOCK` requests queued during command execution.
+priv fn process_pending_unblocks(
+    mut server: Server,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } {
+    if server.store.pending_unblocks.len() == 0 {
+        return
+    }
+    let unblocks = std.mem.take(mut server.store.pending_unblocks)
+    for req in unblocks {
+        let fd = req.client_id
+        let .Some(conn) = server.connections.remove(fd) else { continue }
+        if conn.blocked is .Some(blocked_req) {
+            let reply = if req.with_error {
+                Reply.Error("UNBLOCKED client unblocked via CLIENT UNBLOCK")
+            } else {
+                blocked_timeout_reply(blocked_req)
+            }
+            remove_blocked_fd(mut server, fd)
+            conn.blocked = .None
+            encode_reply_for_version(mut conn.outbox, reply, conn.session.protocol_version)
+            process_inbox(mut server.store, mut conn)
+            if conn.blocked is .Some(_) {
+                server.blocked_clients.push(fd)
+                server.store.blocked_client_ids.insert(fd, true)
+            }
+            let keep = flush_outbox(mut poller, fd, mut conn)
+            if keep {
+                server.connections.insert(fd, move conn)
+            } else {
+                remove_blocked_fd(mut server, fd)
+                pubsub_unregister_client(mut server.store, fd)
+                std.sys.Poll.deregister(mut poller, fd) ?? ()
+                close_raw_fd(fd)
+            }
+        } else {
+            server.connections.insert(fd, move conn)
+        }
+    }
+    server.store.connected_clients = server.connections.len()
+}
+
+/// Drains `store.pending_deliveries` into target connections' outboxes and flushes them.
+priv fn flush_pending_deliveries(
+    mut server: Server,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll, std.sys.Net } {
+    if server.store.pending_deliveries.len() == 0 {
+        return
+    }
+    let deliveries = std.mem.take(mut server.store.pending_deliveries)
+    let touched: Vec<i32> = []
+    for delivery in move deliveries {
+        let target_fd = delivery.client_id
+        if server.connections.index_of_opt(target_fd) is .Some(index) {
+            server.connections.with_value_mut(index) { mut conn =>
+                encode_reply_for_version(mut conn.outbox, delivery.reply, conn.session.protocol_version)
+            }
+            touched.push(target_fd)
+        }
+    }
+    for fd in touched {
+        let .Some(conn) = server.connections.remove(fd) else { continue }
+        let keep = flush_outbox(mut poller, fd, mut conn)
+        if keep {
+            server.connections.insert(fd, move conn)
+        } else {
+            remove_blocked_fd(mut server, fd)
+            pubsub_unregister_client(mut server.store, fd)
+            std.sys.Poll.deregister(mut poller, fd) ?? ()
+            close_raw_fd(fd)
+        }
+    }
+}
+
+/// Wakes blocked clients in FIFO order whose keys now have data or whose timeout has expired.
+/// Loops up to 64 passes to propagate chained `BLMOVE`/`BRPOPLPUSH` wakeups cleanly.
+priv fn wake_blocked_clients(
+    mut server: Server,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } {
+    process_pending_unblocks(mut server, mut poller)
+    if server.blocked_clients.len() == 0 {
+        return
+    }
+    let now_ms = current_time_ms()
+    for _pass in 0..64 {
+        if server.blocked_clients.len() == 0 {
+            break
+        }
+        let woke_any = false
+        let still_blocked: Vec<i32> = []
+        let queue = std.mem.take(mut server.blocked_clients)
+        for fd in queue {
+            let .Some(conn) = server.connections.remove(fd) else {
+                let _ = server.store.blocked_client_ids.remove(fd)
+                continue
+            }
+            let .Some(req) = conn.blocked else {
+                let _ = server.store.blocked_client_ids.remove(fd)
+                server.connections.insert(fd, move conn)
+                continue
+            }
+            let is_list_move = req.op is .ListMove { .. }
+            let outcome: Option<Reply> = try_fulfill_blocked(mut server.store, req, conn.session.protocol_version) catch {
+                Error.WrongType => {
+                    if is_list_move {
+                        // In BRPOPLPUSH/BLMOVE, destination WRONGTYPE wakes the client with error.
+                        .Some(.Error("WRONGTYPE Operation against a key holding the wrong kind of value"))
+                    } else {
+                        .None
+                    }
+                },
+                error => .Some(.Error("$error")),
+            }
+            let resolved: Option<Reply> = match move outcome {
+                .Some(reply) => .Some(move reply),
+                .None => {
+                    if req.deadline_ms is .Some(deadline) && now_ms >= deadline {
+                        .Some(blocked_timeout_reply(req))
+                    } else {
+                        .None
+                    }
+                },
+            }
+            match move resolved {
+                .Some(reply) => {
+                    woke_any = true
+                    let _ = server.store.blocked_client_ids.remove(fd)
+                    conn.blocked = .None
+                    encode_reply_for_version(mut conn.outbox, reply, conn.session.protocol_version)
+                    process_inbox(mut server.store, mut conn)
+                    if conn.blocked is .Some(_) {
+                        still_blocked.push(fd)
+                        server.store.blocked_client_ids.insert(fd, true)
+                    }
+                    let keep = flush_outbox(mut poller, fd, mut conn)
+                    if keep {
+                        server.connections.insert(fd, move conn)
+                    } else {
+                        let _ = server.store.blocked_client_ids.remove(fd)
+                        pubsub_unregister_client(mut server.store, fd)
+                        std.sys.Poll.deregister(mut poller, fd) ?? ()
+                        close_raw_fd(fd)
+                    }
+                },
+                .None => {
+                    still_blocked.push(fd)
+                    server.connections.insert(fd, move conn)
+                },
+            }
+        }
+        for fd in still_blocked {
+            server.blocked_clients.push(fd)
+        }
+        if !woke_any {
+            break
+        }
+    }
+    server.store.connected_clients = server.connections.len()
 }
 
 /// Flushes `connection.outbox` to `fd`; returns `false` when the connection should be closed.
@@ -180,7 +372,10 @@ priv fn accept_pending(mut server: Server, mut poller: std.sys.Poller, listener_
             .Some(client_fd) => {
                 let raw = std.os.into_raw(move client_fd)
                 if watch_client(mut poller, raw, std.sys.Interest.of(.Readable)) {
-                    server.connections.insert(raw, Connection.new())
+                    let conn = Connection.new()
+                    conn.session.client_id = raw
+                    server.connections.insert(raw, move conn)
+                    server.store.connected_clients = server.connections.len()
                 } else {
                     close_raw_fd(raw)
                 }
@@ -206,8 +401,40 @@ priv fn handle_client_event(
     } else if readable {
         match read_into_inbox(fd, mut connection.inbox) {
             .Moved(_) => {
-                process_inbox(mut server.store, mut connection)
-                flush_outbox(mut poller, fd, mut connection)
+                server.connections.insert(fd, move connection)
+                loop {
+                    let .Some(cur) = server.connections.remove(fd) else { break }
+                    let more = process_inbox_step(mut server.store, mut cur)
+                    let now_blocked = cur.blocked is .Some(_)
+                    let keep = flush_outbox(mut poller, fd, mut cur)
+                    if keep {
+                        server.connections.insert(fd, move cur)
+                        if now_blocked {
+                            let already = for item in server.blocked_clients {
+                                if item == fd { break true }
+                            } else {
+                                false
+                            }
+                            if !already {
+                                server.blocked_clients.push(fd)
+                                server.store.blocked_client_ids.insert(fd, true)
+                            }
+                        }
+                    } else {
+                        remove_blocked_fd(mut server, fd)
+                        pubsub_unregister_client(mut server.store, fd)
+                        std.sys.Poll.deregister(mut poller, fd) ?? ()
+                        close_raw_fd(fd)
+                    }
+                    server.store.connected_clients = server.connections.len()
+                    flush_pending_deliveries(mut server, mut poller)
+                    wake_blocked_clients(mut server, mut poller)
+                    flush_pending_deliveries(mut server, mut poller)
+                    if !keep || !more || now_blocked {
+                        break
+                    }
+                }
+                return
             },
             .Blocked => {
                 let interest = if connection.outbox.len() > 0 {
@@ -223,11 +450,29 @@ priv fn handle_client_event(
         true
     }
     if keep_open {
+        let now_blocked = connection.blocked is .Some(_)
         server.connections.insert(fd, move connection)
+        if now_blocked {
+            let already = for item in server.blocked_clients {
+                if item == fd { break true }
+            } else {
+                false
+            }
+            if !already {
+                server.blocked_clients.push(fd)
+                server.store.blocked_client_ids.insert(fd, true)
+            }
+        }
     } else {
+        remove_blocked_fd(mut server, fd)
+        pubsub_unregister_client(mut server.store, fd)
         std.sys.Poll.deregister(mut poller, fd) ?? ()
         close_raw_fd(fd)
     }
+    server.store.connected_clients = server.connections.len()
+    flush_pending_deliveries(mut server, mut poller)
+    wake_blocked_clients(mut server, mut poller)
+    flush_pending_deliveries(mut server, mut poller)
 }
 
 /// Registers `listener_fd` on `poller` so the server begins accepting connections.
@@ -244,8 +489,17 @@ pub fn step_once(
     mut events: Vec<std.sys.PollEvent>,
     timeout_ns: Option<u64>,
 ) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } fails { std.sys.IoError } {
-    let _ = std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
+    let effective_timeout: Option<u64> = if server.blocked_clients.len() > 0 {
+        match timeout_ns {
+            .Some(ns) => .Some(std.num.min(ns, 10_000_000)),
+            .None => .Some(10_000_000),
+        }
+    } else {
+        timeout_ns
+    }
+    let _ = std.sys.Poll.wait(mut poller, mut events, effective_timeout)?
     active_expire_cycle(mut server.store)
+    wake_blocked_clients(mut server, mut poller)
     for index in 0..events.len() {
         let event = events[index]
         if event.token.raw == LISTENER_TOKEN {
@@ -262,6 +516,8 @@ pub fn step_once(
             )
         }
     }
+    wake_blocked_clients(mut server, mut poller)
+    flush_pending_deliveries(mut server, mut poller)
 }
 
 /// Closes all open client connections tracked in `server`.

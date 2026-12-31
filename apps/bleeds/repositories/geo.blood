@@ -1,0 +1,189 @@
+/// Geospatial repository & WGS84 52-bit geohash + Haversine calculations (backed by ZSet).
+namespace bleeds
+
+/// Redis WGS84 Mercator coordinate bounds.
+pub const GEO_LONG_MIN: f64 = -180.0
+pub const GEO_LONG_MAX: f64 = 180.0
+pub const GEO_LAT_MIN: f64 = -85.05112878
+pub const GEO_LAT_MAX: f64 = 85.05112878
+
+/// Earth radius in meters (exact Redis `EARTH_RADIUS_IN_METERS`).
+priv const EARTH_RADIUS_METERS: f64 = 6_372_797.560856
+priv const DEG_TO_RAD: f64 = 0.017453292519943295769236907684886
+
+/// Standard geohash base32 alphabet.
+priv const GEOHASH_ALPHABET: [u8; 32] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'b', 'c', 'd', 'e', 'f', 'g',
+    'h', 'j', 'k', 'm', 'n', 'p', 'q', 'r',
+    's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+]
+
+/// Interleaves two 32-bit unsigned integers (`x` in even bits, `y` in odd bits).
+@overflow(wrap)
+priv fn interleave64(xlo: u32, ylo: u32) -> u64 {
+    let x = xlo.to_u64()
+    let y = ylo.to_u64()
+    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF
+    y = (y | (y << 16)) & 0x0000_FFFF_0000_FFFF
+    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF
+    y = (y | (y << 8)) & 0x00FF_00FF_00FF_00FF
+    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F
+    y = (y | (y << 4)) & 0x0F0F_0F0F_0F0F_0F0F
+    x = (x | (x << 2)) & 0x3333_3333_3333_3333
+    y = (y | (y << 2)) & 0x3333_3333_3333_3333
+    x = (x | (x << 1)) & 0x5555_5555_5555_5555
+    y = (y | (y << 1)) & 0x5555_5555_5555_5555
+    x | (y << 1)
+}
+
+/// Deinterleaves a 64-bit Morton code back into `(even_bits, odd_bits)`.
+@overflow(wrap)
+priv fn deinterleave64(interleaved: u64) -> (u32, u32) {
+    let x = interleaved & 0x5555_5555_5555_5555
+    let y = (interleaved >> 1) & 0x5555_5555_5555_5555
+    x = (x | (x >> 1)) & 0x3333_3333_3333_3333
+    y = (y | (y >> 1)) & 0x3333_3333_3333_3333
+    x = (x | (x >> 2)) & 0x0F0F_0F0F_0F0F_0F0F
+    y = (y | (y >> 2)) & 0x0F0F_0F0F_0F0F_0F0F
+    x = (x | (x >> 4)) & 0x00FF_00FF_00FF_00FF
+    y = (y | (y >> 4)) & 0x00FF_00FF_00FF_00FF
+    x = (x | (x >> 8)) & 0x0000_FFFF_0000_FFFF
+    y = (y | (y >> 8)) & 0x0000_FFFF_0000_FFFF
+    x = (x | (x >> 16)) & 0x0000_0000_FFFF_FFFF
+    y = (y | (y >> 16)) & 0x0000_0000_FFFF_FFFF
+    (x.to_u32(), y.to_u32())
+}
+
+/// Returns `true` when `(longitude, latitude)` is inside Redis's valid WGS84 Mercator bounds.
+pub fn geo_coords_valid(longitude: f64, latitude: f64) -> bool {
+    !longitude.is_nan()
+        && !latitude.is_nan()
+        && longitude >= GEO_LONG_MIN
+        && longitude <= GEO_LONG_MAX
+        && latitude >= GEO_LAT_MIN
+        && latitude <= GEO_LAT_MAX
+}
+
+/// Encodes `(longitude, latitude)` into a 52-bit geohash integer over `[lat_min, lat_max]`.
+priv fn geohash_encode_bits(
+    longitude: f64,
+    latitude: f64,
+    lat_min: f64,
+    lat_max: f64,
+) -> u64 {
+    let lat_offset = (latitude - lat_min) / (lat_max - lat_min)
+    let lon_offset = (longitude - GEO_LONG_MIN) / (GEO_LONG_MAX - GEO_LONG_MIN)
+    let scale: f64 = 67_108_864.0 // 2^26
+    let lat_int: u32 = if lat_offset >= 1.0 { 67_108_863 } else if lat_offset <= 0.0 { 0 } else { (lat_offset * scale).to_u32() }
+    let lon_int: u32 = if lon_offset >= 1.0 { 67_108_863 } else if lon_offset <= 0.0 { 0 } else { (lon_offset * scale).to_u32() }
+    interleave64(lat_int, lon_int)
+}
+
+/// Encodes `(longitude, latitude)` into Redis's 52-bit WGS84 Mercator ZSet score.
+pub fn geo_encode_wgs84(longitude: f64, latitude: f64) -> u64 {
+    geohash_encode_bits(longitude, latitude, GEO_LAT_MIN, GEO_LAT_MAX)
+}
+
+/// Decodes a 52-bit WGS84 geohash back into the cell midpoint `(longitude, latitude)`.
+pub fn geo_decode_wgs84(bits: u64) -> (f64, f64) {
+    let (lat_int, lon_int) = deinterleave64(bits)
+    let scale: f64 = 67_108_864.0
+    let lat_span = GEO_LAT_MAX - GEO_LAT_MIN
+    let lon_span = GEO_LONG_MAX - GEO_LONG_MIN
+    let lat_lo = GEO_LAT_MIN + (lat_int.to_f64() / scale) * lat_span
+    let lat_hi = GEO_LAT_MIN + ((lat_int.to_f64() + 1.0) / scale) * lat_span
+    let lon_lo = GEO_LONG_MIN + (lon_int.to_f64() / scale) * lon_span
+    let lon_hi = GEO_LONG_MIN + ((lon_int.to_f64() + 1.0) / scale) * lon_span
+    ((lon_lo + lon_hi) / 2.0, (lat_lo + lat_hi) / 2.0)
+}
+
+/// Formats a 52-bit WGS84 geohash score as Redis's 11-character standard base32 geohash string.
+pub fn geo_hash_string(bits: u64) -> Vec<u8> {
+    let (lon, lat) = geo_decode_wgs84(bits)
+    let std_bits = geohash_encode_bits(lon, lat, -90.0, 90.0)
+    let out: Vec<u8> = Vec.with_capacity(11)
+    for index in 0..11 {
+        let idx = if index == 10 {
+            0u64
+        } else {
+            (std_bits >> (52 - (index + 1) * 5)) & 31
+        }
+        out.push(GEOHASH_ALPHABET[idx])
+    }
+    out
+}
+
+/// Computes the Haversine distance in meters between `(lon1, lat1)` and `(lon2, lat2)`.
+pub fn geo_distance_meters(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
+    let lat1r = lat1 * DEG_TO_RAD
+    let lat2r = lat2 * DEG_TO_RAD
+    let v = std.f64.sin((lon2 * DEG_TO_RAD - lon1 * DEG_TO_RAD) / 2.0)
+    if v == 0.0 {
+        let diff = lat2r - lat1r
+        return EARTH_RADIUS_METERS * (if diff < 0.0 { -diff } else { diff })
+    }
+    let u = std.f64.sin((lat2r - lat1r) / 2.0)
+    let a = u * u + std.f64.cos(lat1r) * std.f64.cos(lat2r) * v * v
+    let clamped = if a > 1.0 { 1.0 } else if a < 0.0 { 0.0 } else { a }
+    2.0 * EARTH_RADIUS_METERS * std.f64.asin(std.f64.pow(clamped, 0.5))
+}
+
+/// Converts a Redis geo distance unit token (`m`, `km`, `ft`, `mi`) into meters per unit.
+pub fn parse_geo_unit(bytes: [u8]) -> Option<f64> {
+    match lower_ascii(bytes) {
+        "m" => .Some(1.0),
+        "km" => .Some(1000.0),
+        "ft" => .Some(0.3048),
+        "mi" => .Some(1609.34),
+        _ => .None,
+    }
+}
+
+/// Formats a floating-point value with `decimals` fixed fractional digits (for `GEODIST`/`GEOPOS`).
+pub fn format_fixed_f64(value: f64, decimals: u64) -> Vec<u8> {
+    std.bytes.of_str(std.text.fmt_f64_fixed(value, decimals))
+}
+
+/// Matched geospatial search point with distance, decoded coordinates, and raw 52-bit geohash.
+pub struct GeoMatch {
+    pub member: Vec<u8>
+    pub distance_meters: f64
+    pub score: u64
+    pub longitude: f64
+    pub latitude: f64
+}
+
+/// Shape of a geospatial search area (`BYRADIUS` or `BYBOX`).
+@derive(Copy, Eq)
+pub enum GeoShape {
+    Circle { radius_meters: f64 }
+    Box { width_meters: f64, height_meters: f64 }
+}
+
+/// Returns `Some(distance_meters)` if `(lon, lat)` falls inside `shape` centered at `(center_lon, center_lat)`.
+pub fn geo_point_in_shape(
+    center_lon: f64,
+    center_lat: f64,
+    lon: f64,
+    lat: f64,
+    shape: GeoShape,
+) -> Option<f64> {
+    let dist = geo_distance_meters(center_lon, center_lat, lon, lat)
+    match shape {
+        .Circle { radius_meters } => {
+            if dist <= radius_meters { .Some(dist) } else { .None }
+        },
+        .Box { width_meters, height_meters } => {
+            let lat_dist = geo_distance_meters(center_lon, center_lat, center_lon, lat)
+            if lat_dist > height_meters / 2.0 {
+                return .None
+            }
+            let lon_dist = geo_distance_meters(center_lon, lat, lon, lat)
+            if lon_dist > width_meters / 2.0 {
+                return .None
+            }
+            .Some(dist)
+        },
+    }
+}

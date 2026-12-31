@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     clang \
     curl \
+    git \
     tar \
     && rm -rf /var/lib/apt/lists/*
 
@@ -15,10 +16,10 @@ RUN curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_V
 ENV PATH="/root/.blood/bin:${PATH}"
 
 WORKDIR /build
-COPY workspace.blood blood-lint.json ./
+COPY workspace.blood blood-lint.json package.lock ./
 COPY apps ./apps
 
-RUN mkdir -p /build/bin && blood check && blood build bleeds.main -o /build/bin/bleeds
+RUN mkdir -p /build/bin && blood pkg fetch && blood check && blood build bleeds.main -o /build/bin/bleeds
 
 FROM ubuntu:24.04 AS runtime
 

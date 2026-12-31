@@ -185,6 +185,100 @@ class TestBleedsEndToEnd(unittest.TestCase):
             self.assertEqual(data, b"+PONG\r\n+OK\r\n$1\r\nv\r\n+OK\r\n")
         self.assertIsNone(self.client.get("late"))
 
+    def test_bitmaps_bitfield_geo_and_hyperloglog(self) -> None:
+        # Bitmaps & Bitfield
+        self.client.set("bm", "foobar")
+        self.assertEqual(self.client.bitcount("bm"), 26)
+        self.assertEqual(self.client.bitpos("bm", 1), 1)
+        self.client.set("bm2", "abcdef")
+        self.assertEqual(self.client.bitop("AND", "bm_out", "bm", "bm2"), 6)
+        bf = self.client.bitfield("bf_key")
+        bf.set("u8", 0, 100).incrby("u8", 0, 50).get("u8", 0)
+        self.assertEqual(bf.execute(), [0, 150, 150])
+
+        # Geospatial
+        self.assertEqual(
+            self.client.geoadd("cities", [13.361389, 38.115556, "Palermo", 15.087269, 37.502669, "Catania"]),
+            2,
+        )
+        dist = float(self.client.geodist("cities", "Palermo", "Catania", unit="km"))
+        self.assertGreater(dist, 160.0)
+        self.assertLess(dist, 170.0)
+        self.assertEqual(
+            self.client.geosearch("cities", longitude=15, latitude=37, radius=200, unit="km", sort="ASC"),
+            ["Catania", "Palermo"],
+        )
+
+        # HyperLogLog
+        self.assertEqual(self.client.pfadd("hll:a", "u1", "u2", "u3"), 1)
+        self.assertEqual(self.client.pfadd("hll:b", "u3", "u4", "u5"), 1)
+        self.assertEqual(self.client.pfcount("hll:a"), 3)
+        self.client.pfmerge("hll:merged", "hll:a", "hll:b")
+        self.assertEqual(self.client.pfcount("hll:merged"), 5)
+
+    def test_streams_consumer_groups_and_blocking(self) -> None:
+        id1 = self.client.xadd("events", {"kind": "signup", "user": "ada"})
+        id2 = self.client.xadd("events", {"kind": "login", "user": "ada"})
+        self.assertEqual(self.client.xlen("events"), 2)
+        self.assertEqual(len(self.client.xrange("events", "-", "+")), 2)
+
+        self.client.xgroup_create("events", "workers", id="0")
+        msgs = self.client.xreadgroup("workers", "c1", {"events": ">"}, count=2)
+        self.assertEqual(len(msgs[0][1]), 2)
+        self.assertEqual(self.client.xack("events", "workers", id1, id2), 2)
+
+        # Blocking BLPOP woken up by second connection
+        import threading
+
+        received: list[object] = []
+
+        def waiter() -> None:
+            w = redis.Redis(host=self.host, port=self.port, decode_responses=True)
+            try:
+                received.append(w.blpop("jobs", timeout=2))
+            finally:
+                w.close()
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        time.sleep(0.08)
+        self.client.rpush("jobs", "payload-1")
+        thread.join(timeout=3.0)
+        self.assertEqual(received, [("jobs", "payload-1")])
+
+    def test_pubsub_and_lua_scripting_and_functions(self) -> None:
+        # Live Pub/Sub across two TCP connections
+        sub = redis.Redis(host=self.host, port=self.port, decode_responses=True)
+        ps = sub.pubsub()
+        try:
+            ps.subscribe("news")
+            sub_msg = ps.get_message(timeout=1.0)
+            self.assertIsNotNone(sub_msg)
+            self.assertEqual(self.client.publish("news", "hello-pubsub"), 1)
+            msg = ps.get_message(timeout=1.0)
+            self.assertEqual(msg["data"], "hello-pubsub")
+        finally:
+            ps.close()
+            sub.close()
+
+        # Sandboxed Lua 5.1 EVAL / EVALSHA / SCRIPT LOAD
+        sha = self.client.script_load("redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])")
+        self.assertEqual(self.client.script_exists(sha), [True])
+        self.assertEqual(self.client.evalsha(sha, 1, "lua:k", "from-lua"), "from-lua")
+
+        # Redis Functions (FUNCTION LOAD / FCALL)
+        lib = "#!lua name=mylib\nredis.register_function('greet', function(KEYS, ARGV) return 'hi ' .. ARGV[1] end)\n"
+        self.assertEqual(self.client.function_load(lib, replace=True), "mylib")
+        self.assertEqual(self.client.fcall("greet", 0, "bleeds"), "hi bleeds")
+
+        # SORT & DUMP / RESTORE
+        self.client.rpush("nums", "30", "10", "20")
+        self.assertEqual(self.client.sort("nums"), ["10", "20", "30"])
+        dumped = self.raw_client.dump(b"lua:k")
+        self.assertIsNotNone(dumped)
+        self.raw_client.restore(b"lua:copy", 0, dumped, replace=True)
+        self.assertEqual(self.client.get("lua:copy"), "from-lua")
+
 
 @unittest.skipIf(REMOTE_HOST is not None, "Local process restart test skipped in remote container mode")
 class TestBleedsPersistence(unittest.TestCase):

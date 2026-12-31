@@ -1,74 +1,78 @@
 /// Binary-safe Redis glob pattern matching (`*`, `?`, `[abc]`, `[a-z]`, `[^a]`, `\x`).
+/// Uses iterative single-star backtracking so adversarial patterns like `*?*?*?...` run in O(N*M)
+/// without exponential recursion or stack growth.
 namespace bleeds
 
 /// Returns `true` if `text` matches Redis glob `pattern` (exact Redis `stringmatchlen` rules).
+/// Enforces Redis's 1000-wildcard safety limit so pathological patterns like `repeat "*?" 50000` fail fast.
 pub fn matches_glob(pattern: [u8], text: [u8]) -> bool {
-    match_glob_at(pattern, 0, text, 0)
-}
-
-priv fn match_glob_at(pattern: [u8], pattern_start: u64, text: [u8], text_start: u64) -> bool
-    requires pattern_start <= pattern.len() && text_start <= text.len()
-{
     let pattern_len = pattern.len()
     let text_len = text.len()
-    loop (pattern_index: u64 = pattern_start, text_index: u64 = text_start) {
-        if pattern_index == pattern_len {
-            break text_index == text_len
+    let p_idx: u64 = 0
+    let t_idx: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    let star_count: u64 = 0
+    while t_idx < text_len || p_idx < pattern_len {
+        if p_idx < pattern_len {
+            let p_byte = pattern[p_idx]
+            if p_byte == '*' {
+                while p_idx < pattern_len && pattern[p_idx] == '*' {
+                    p_idx += 1
+                }
+                star_count += 1
+                if star_count > 1000 {
+                    return false
+                }
+                if p_idx == pattern_len {
+                    return true
+                }
+                star_p = .Some(p_idx)
+                star_t = t_idx
+                continue
+            } else if p_byte == '?' && t_idx < text_len {
+                p_idx += 1
+                t_idx += 1
+                continue
+            } else if p_byte == '[' && t_idx < text_len {
+                let class_start = p_idx + 1
+                let negated = class_start < pattern_len && pattern[class_start] == '^'
+                let scan_start = if negated { class_start + 1 } else { class_start }
+                let class_scan = scan_char_class(pattern, scan_start, text[t_idx])
+                let matched_char = if negated { !class_scan.matched } else { class_scan.matched }
+                if matched_char {
+                    p_idx = class_scan.next_index
+                    t_idx += 1
+                    continue
+                }
+            } else if p_byte == '\\' && t_idx < text_len {
+                let lit_idx = if p_idx + 1 < pattern_len { p_idx + 1 } else { p_idx }
+                if text[t_idx] == pattern[lit_idx] {
+                    p_idx = lit_idx + 1
+                    t_idx += 1
+                    continue
+                }
+            } else if t_idx < text_len && text[t_idx] == p_byte {
+                p_idx += 1
+                t_idx += 1
+                continue
+            }
         }
-        let pattern_byte = pattern[pattern_index]
-        if pattern_byte == '*' {
-            // Collapse consecutive `*` wildcards to prevent exponential backtracking.
-            let next_pattern = loop (skip: u64 = pattern_index + 1) {
-                if skip < pattern_len && pattern[skip] == '*' {
-                    continue(skip + 1)
+        // Current path failed; backtrack to the most recent `*` wildcard if any.
+        match star_p {
+            .Some(saved_p) => {
+                if star_t < text_len {
+                    star_t += 1
+                    t_idx = star_t
+                    p_idx = saved_p
+                    continue
                 }
-                break skip
-            }
-            if next_pattern == pattern_len {
-                break true
-            }
-            let matched = loop (probe: u64 = text_index) {
-                if match_glob_at(pattern, next_pattern, text, probe) {
-                    break true
-                }
-                if probe == text_len {
-                    break false
-                }
-                continue(probe + 1)
-            }
-            break matched
-        } else if pattern_byte == '?' {
-            if text_index == text_len {
-                break false
-            }
-            continue(pattern_index + 1, text_index + 1)
-        } else if pattern_byte == '[' {
-            if text_index == text_len {
-                break false
-            }
-            let class_index = pattern_index + 1
-            let negated = class_index < pattern_len && pattern[class_index] == '^'
-            let scan_start = if negated { class_index + 1 } else { class_index }
-            let target = text[text_index]
-            let class_scan = scan_char_class(pattern, scan_start, target)
-            let matched_char = if negated { !class_scan.matched } else { class_scan.matched }
-            if !matched_char {
-                break false
-            }
-            continue(class_scan.next_index, text_index + 1)
-        } else if pattern_byte == '\\' {
-            let literal_index = if pattern_index + 1 < pattern_len { pattern_index + 1 } else { pattern_index }
-            if text_index == text_len || text[text_index] != pattern[literal_index] {
-                break false
-            }
-            continue(literal_index + 1, text_index + 1)
-        } else {
-            if text_index == text_len || text[text_index] != pattern_byte {
-                break false
-            }
-            continue(pattern_index + 1, text_index + 1)
+                return false
+            },
+            .None => return false,
         }
     }
+    true
 }
 
 @derive(Copy, Eq)

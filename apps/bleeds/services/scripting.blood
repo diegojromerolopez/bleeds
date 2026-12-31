@@ -1,0 +1,684 @@
+/// Lua 5.1 scripting (`EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `SCRIPT`) and
+/// Redis Functions (`FUNCTION`, `FCALL`, `FCALL_RO`) powered by Blood's sandboxed `lua` package.
+namespace bleeds
+
+/// Computes the 40-character lowercase hexadecimal SHA-1 digest of `bytes`.
+pub fn sha1_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha1(bytes)
+    let out = std.bytes.Bytes.with_capacity(40)
+    for byte in digest {
+        out.push_hex(byte.to_u64(), 2, std.enc.Case.Lower)
+    }
+    out.into_str() ?? ""
+}
+
+/// Lua bootstrap snippet exposing the `redis` API table over our host bridge functions.
+priv const REDIS_LUA_BOOTSTRAP: [u8] = b"
+redis = {
+  call = function(...) return __bleeds_call(...) end,
+  pcall = function(...) return __bleeds_pcall(...) end,
+  sha1hex = function(x) return __bleeds_sha1hex(tostring(x)) end,
+  error_reply = function(msg) return {err = tostring(msg)} end,
+  status_reply = function(msg) return {ok = tostring(msg)} end,
+  setresp = function(v) __bleeds_setresp(v) end,
+  log = function(...) end,
+  register_function = function(name_or_tbl, cb)
+    if type(name_or_tbl) == 'table' then
+      local fname = name_or_tbl.function_name
+      __bleeds_funcs[fname] = name_or_tbl.callback
+      __bleeds_register_fn(fname)
+    else
+      __bleeds_funcs[name_or_tbl] = cb
+      __bleeds_register_fn(name_or_tbl)
+    end
+  end,
+  LOG_DEBUG = 0,
+  LOG_VERBOSE = 1,
+  LOG_NOTICE = 2,
+  LOG_WARNING = 3,
+}
+__bleeds_funcs = {}
+"
+
+/// State bridged into the sandboxed Lua 5.1 VM via `lua.Host`.
+priv struct LuaBridge {
+    store: Store
+    session: ClientSession
+    read_only: bool
+    script_resp: u8
+    registered_functions: Vec<str>
+}
+
+/// Converts a single `lua.Value` argument from `redis.call(...)` to raw Redis command bytes.
+priv fn lua_arg_to_bytes(value: lua.Value) -> Vec<u8> fails { lua.Error } {
+    match value {
+        .Str(bytes) => bytes.clone(),
+        .Num(num) => {
+            if std.f64.is_finite(num) && std.f64.trunc(num) == num
+                && num >= -9_007_199_254_740_992.0 && num <= 9_007_199_254_740_992.0
+            {
+                format_i64_bytes(num.to_i64())
+            } else {
+                format_redis_f64(num)
+            }
+        },
+        _ => fail lua.Error.host("Lua redis lib command arguments must be strings or integers"),
+    }
+}
+
+/// Converts a Redis `Reply` into a `lua.Value` following Redis's RESP2/RESP3 Lua bridge rules.
+priv fn reply_to_lua(reply: Reply, resp_version: u8, raise_on_error: bool) -> lua.Value fails { lua.Error } {
+    match reply {
+        .Integer(n) => .Num(n.to_f64()),
+        .Double(d) => {
+            if resp_version >= 3 {
+                .Table([lua.Entry { key: lua.Value.from_str("double"), value: .Num(d) }])
+            } else {
+                .Str(format_redis_f64(d))
+            }
+        },
+        .BulkBytes(bytes) => .Str(bytes.clone()),
+        .BulkString(text) => lua.Value.from_str(text),
+        .SimpleString(text) => .Table([lua.Entry { key: lua.Value.from_str("ok"), value: lua.Value.from_str(text) }]),
+        .Error(msg) => {
+            if raise_on_error {
+                fail lua.Error.host(msg)
+            }
+            .Table([lua.Entry { key: lua.Value.from_str("err"), value: lua.Value.from_str(msg) }])
+        },
+        .NullBulk | .NullArray | .NoReply => {
+            if resp_version >= 3 { .Nil } else { .Bool(false) }
+        },
+        .Array(items) | .Push(items) => {
+            let entries: Vec<lua.Entry> = Vec.with_capacity(items.len())
+            for idx in 0..items.len() {
+                let converted = reply_to_lua(items[idx], resp_version, false)?
+                entries.push(lua.Entry { key: .Num((idx + 1).to_f64()), value: move converted })
+            }
+            .Table(move entries)
+        },
+        .Map(pairs) => {
+            let entries: Vec<lua.Entry> = []
+            if resp_version >= 3 {
+                for pair in pairs {
+                    let k = reply_to_lua(pair.0, resp_version, false)?
+                    let v = reply_to_lua(pair.1, resp_version, false)?
+                    entries.push(lua.Entry { key: move k, value: move v })
+                }
+                .Table([lua.Entry { key: lua.Value.from_str("map"), value: .Table(move entries) }])
+            } else {
+                let pos: u64 = 1
+                for pair in pairs {
+                    let k = reply_to_lua(pair.0, resp_version, false)?
+                    let v = reply_to_lua(pair.1, resp_version, false)?
+                    entries.push(lua.Entry { key: .Num(pos.to_f64()), value: move k })
+                    pos += 1
+                    entries.push(lua.Entry { key: .Num(pos.to_f64()), value: move v })
+                    pos += 1
+                }
+                .Table(move entries)
+            }
+        },
+    }
+}
+
+/// Converts a Lua return value back into a Redis `Reply`.
+priv fn lua_to_reply(value: lua.Value) -> Reply {
+    match value {
+        .Nil => .NullBulk,
+        .Bool(flag) => if flag { .Integer(1) } else { .NullBulk },
+        .Num(num) => {
+            if num.is_nan() || num.is_infinite() {
+                .Integer(0)
+            } else {
+                .Integer(std.f64.trunc(num).to_i64())
+            }
+        },
+        .Str(bytes) => .BulkBytes(bytes.clone()),
+        .Function => .NullBulk,
+        .Table(entries) => {
+            if lua.Value.get_view(value, "err") is .Some(err_val) {
+                if lua.Value.to_str(err_val) is .Some(err_str) {
+                    return .Error(err_str)
+                }
+            }
+            if lua.Value.get_view(value, "ok") is .Some(ok_val) {
+                if lua.Value.to_str(ok_val) is .Some(ok_str) {
+                    return .SimpleString(ok_str)
+                }
+            }
+            if lua.Value.get_view(value, "double") is .Some(dbl_val) {
+                if lua.Value.as_num(dbl_val) is .Some(d) {
+                    return .Double(d)
+                }
+            }
+            // Collect contiguous 1-based integer keys [1, 2, ...].
+            let items: Vec<Reply> = []
+            let next_index: i64 = 1
+            loop {
+                let found: Option<Reply> = loop (idx: u64 = 0) {
+                    if idx >= entries.len() { break .None }
+                    if lua.Value.as_i64(entries[idx].key) is .Some(k) && k == next_index {
+                        if entries[idx].value is .Nil {
+                            break .None
+                        }
+                        break .Some(lua_to_reply(entries[idx].value))
+                    }
+                    continue(idx + 1)
+                }
+                match move found {
+                    .Some(item) => {
+                        items.push(move item)
+                        next_index += 1
+                    },
+                    .None => break,
+                }
+            }
+            .Array(move items)
+        },
+    }
+}
+
+/// Checks whether `command_name` mutates state (disallowed under `EVAL_RO` / `FCALL_RO`).
+priv fn is_write_command(name: str) -> bool {
+    match name {
+        "SET" | "SETNX" | "SETEX" | "PSETEX" | "GETSET" | "GETDEL" | "MSET" | "MSETNX" | "MSETEX"
+        | "APPEND" | "SETRANGE" | "SETBIT" | "BITOP" | "BITFIELD" | "INCR" | "DECR" | "INCRBY"
+        | "DECRBY" | "INCRBYFLOAT" | "DEL" | "UNLINK" | "RENAME" | "RENAMENX" | "MOVE" | "COPY"
+        | "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" | "PERSIST" | "RESTORE" | "FLUSHDB"
+        | "FLUSHALL" | "SWAPDB" | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP"
+        | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "RPOPLPUSH" | "LMOVE" | "LMPOP" | "HSET"
+        | "HMSET" | "HSETNX" | "HDEL" | "HINCRBY" | "HINCRBYFLOAT" | "SADD" | "SREM" | "SPOP"
+        | "SMOVE" | "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" | "ZADD" | "ZREM" | "ZINCRBY"
+        | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE" | "ZREMRANGEBYLEX" | "ZPOPMIN" | "ZPOPMAX"
+        | "ZMPOP" | "ZRANGESTORE" | "ZUNIONSTORE" | "ZINTERSTORE" | "ZDIFFSTORE" | "GEOADD"
+        | "GEOSEARCHSTORE" | "PFADD" | "PFMERGE" | "XADD" | "XDEL" | "XTRIM" | "XGROUP"
+        | "XACK" | "XCLAIM" | "XAUTOCLAIM" => true,
+        _ => false,
+    }
+}
+
+/// Host service layer connecting `lua.Vm` callbacks to `Store` and `ClientSession`.
+priv layer RedisLuaHost(bridge: view std.sync.Shared<std.sync.Mutex<LuaBridge>>): lua.Host
+    needs { std.sys.Clock, Journal }
+{
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "__bleeds_sha1hex" {
+            let input: Vec<u8> = if args.len() > 0 {
+                lua_arg_to_bytes(args[0])?
+            } else {
+                []
+            }
+            return [lua.Value.from_str(sha1_hex(input))]
+        }
+        if name == "__bleeds_setresp" {
+            if args.len() > 0 {
+                if lua.Value.as_i64(args[0]) is .Some(v) && (v == 2 || v == 3) {
+                    std.sync.Shared.with_mutex(bridge) { mut state =>
+                        state.script_resp = v.to_u8()
+                    }
+                }
+            }
+            return []
+        }
+        if name == "__bleeds_register_fn" {
+            if args.len() > 0 {
+                if lua.Value.to_str(args[0]) is .Some(fname) {
+                    std.sync.Shared.with_mutex(bridge) { mut state =>
+                        state.registered_functions.push(fname.clone())
+                    }
+                }
+            }
+            return []
+        }
+        if name == "__bleeds_call" || name == "__bleeds_pcall" {
+            if args.len() == 0 {
+                fail lua.Error.host("Please specify at least one argument for redis.call()")
+            }
+            let cmd_args: Vec<Vec<u8>> = Vec.with_capacity(args.len())
+            for arg in args {
+                cmd_args.push(lua_arg_to_bytes(arg)?)
+            }
+            let cmd_upper = upper_ascii(cmd_args[0])
+            let raise_on_err = name == "__bleeds_call"
+            let (reply, resp_ver): (Reply, u8) = std.sync.Shared.with_mutex(bridge) { mut state =>
+                if state.read_only && is_write_command(cmd_upper) {
+                    (Reply.Error("ERR Write commands are not allowed from read-only scripts."), state.script_resp)
+                } else {
+                    let prev_multi = state.session.executing_multi
+                    state.session.executing_multi = true
+                    let outcome = execute_single_command(mut state.store, mut state.session, cmd_args)
+                    state.session.executing_multi = prev_multi
+                    (move outcome.reply, state.script_resp)
+                }
+            }
+            let converted = reply_to_lua(reply, resp_ver, raise_on_err)?
+            return [move converted]
+        }
+        fail lua.Error.host("unknown host function '$name'")
+    }
+    fn print(_line: str) {}
+}
+
+/// Builds a 1-indexed Lua table from raw byte slices (for `KEYS` and `ARGV`).
+priv fn bytes_slice_to_lua_table(items: [Vec<u8>]) -> lua.Value {
+    let entries: Vec<lua.Entry> = Vec.with_capacity(items.len())
+    for idx in 0..items.len() {
+        entries.push(lua.Entry { key: .Num((idx + 1).to_f64()), value: .Str(items[idx].clone()) })
+    }
+    .Table(move entries)
+}
+
+/// Runs Lua script `source` with `keys`, `argv`, and `read_only` mode against `store` and `session`.
+priv fn run_lua_script(
+    mut store: Store,
+    mut session: ClientSession,
+    source: [u8],
+    keys: [Vec<u8>],
+    argv: [Vec<u8>],
+    read_only: bool,
+) -> CommandOutcome needs { std.sys.Clock, Journal } {
+    let vm = lua.Vm.new() catch {
+        err => return error_outcome("ERR Error initializing Lua VM: $err"),
+    }
+    try {
+        vm.register_fn("__bleeds_call")?
+        vm.register_fn("__bleeds_pcall")?
+        vm.register_fn("__bleeds_sha1hex")?
+        vm.register_fn("__bleeds_setresp")?
+        vm.register_fn("__bleeds_register_fn")?
+        vm.set_global("KEYS", bytes_slice_to_lua_table(keys))?
+        vm.set_global("ARGV", bytes_slice_to_lua_table(argv))?
+    } catch {
+        err => return error_outcome("ERR Error preparing Lua script: $err"),
+    }
+    let moved_store = std.mem.replace(mut store, Store.new())
+    let moved_session = std.mem.replace(mut session, ClientSession.new())
+    let bridge = std.sync.Shared.new_mutex(LuaBridge {
+        store: move moved_store,
+        session: move moved_session,
+        read_only: read_only,
+        script_resp: 2,
+        registered_functions: [],
+    })
+    let eval_result: Result<lua.Value, lua.Error> = provide { RedisLuaHost(bridge) } {
+        try {
+            let _ = vm.eval_with_host(REDIS_LUA_BOOTSTRAP)?
+            .Ok(vm.eval_with_host(source)?)
+        } catch {
+            err => .Err(err),
+        }
+    }
+    match std.sync.Shared.try_unwrap_mutex(move bridge) {
+        .Ok(restored) => {
+            store = move restored.store
+            session = move restored.session
+        },
+        .Err(still_held) => {
+            std.sync.Shared.release_mutex(move still_held)
+        },
+    }
+    match move eval_result {
+        .Ok(value) => CommandOutcome.keep_open(lua_to_reply(value)),
+        .Err(err) => {
+            if err.kind is .Syntax {
+                error_outcome("ERR Error compiling script: ${err.message}")
+            } else {
+                error_outcome("ERR Error running script: ${err.message}")
+            }
+        },
+    }
+}
+
+/// Returns `true` when `name` contains only ASCII letters, digits, or `_` and is non-empty.
+priv fn is_valid_library_name(name: str) -> bool {
+    let bytes = std.bytes.of_str(name)
+    if bytes.len() == 0 { return false }
+    for b in bytes {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses `#!lua name=<libname>` header line from a `FUNCTION LOAD` payload.
+priv fn parse_function_header(code: [u8]) -> Result<(str, str, u64), str> {
+    let line_end: u64 = loop (i: u64 = 0) {
+        if i >= code.len() || code[i] == '\n' { break i }
+        continue(i + 1)
+    }
+    let header_bytes = if line_end > 0 && code[line_end - 1] == '\r' {
+        code[0..line_end - 1]
+    } else {
+        code[0..line_end]
+    }
+    let header = std.text.from_utf8_lossy(header_bytes)
+    if !header.starts_with("#!") {
+        return .Err("ERR Missing library metadata")
+    }
+    let rest = header[2..header.len()].clone()
+    let parts = rest.split(" ")
+    if parts.len() == 0 {
+        return .Err("ERR Missing library metadata")
+    }
+    let engine = parts[0].clone()
+    if upper_ascii(std.bytes.of_str(engine)) != "LUA" {
+        return .Err("ERR Engine '$engine' not found")
+    }
+    let lib_name = ""
+    for idx in 1..parts.len() {
+        let part = parts[idx]
+        if part.starts_with("name=") {
+            lib_name = part[5..part.len()].clone()
+        }
+    }
+    if !is_valid_library_name(lib_name) {
+        return .Err("ERR Library names can only contain letters, numbers, or underscores(_) and must be at least one character long")
+    }
+    let body_start = if line_end < code.len() { line_end + 1 } else { code.len() }
+    .Ok(("LUA", move lib_name, body_start))
+}
+
+/// Dispatches `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `SCRIPT`, `FUNCTION`, `FCALL`, `FCALL_RO`.
+pub fn handle_scripting(
+    mut store: Store,
+    mut session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "EVAL" | "EVAL_RO" | "EVALSHA" | "EVALSHA_RO" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let raw_numkeys = parse_redis_i64(arguments[2])?
+            if raw_numkeys < 0 {
+                return error_outcome("ERR Number of keys can't be negative")
+            }
+            let numkeys = raw_numkeys.to_u64()
+            if 3 + numkeys > argument_count {
+                return error_outcome("ERR Number of keys can't be greater than number of args")
+            }
+            let read_only = name == "EVAL_RO" || name == "EVALSHA_RO"
+            let source: Vec<u8> = if name == "EVALSHA" || name == "EVALSHA_RO" {
+                let sha = lower_ascii(arguments[1])
+                match store.scripts.get_cloned(sha) {
+                    .Some(cached) => move cached,
+                    .None => return error_outcome("NOSCRIPT No matching script. Please use EVAL."),
+                }
+            } else {
+                let code = arguments[1].clone()
+                let digest = sha1_hex(code)
+                store.scripts.insert(move digest, code.clone())
+                move code
+            }
+            let keys = arguments[3..3 + numkeys]
+            let argv = arguments[3 + numkeys..argument_count]
+            run_lua_script(mut store, mut session, source, keys, argv, read_only)
+        },
+        "SCRIPT" => {
+            if argument_count < 2 { return wrong_arity("script") }
+            match upper_ascii(arguments[1]) {
+                "LOAD" => {
+                    if argument_count != 3 { return wrong_arity("script|load") }
+                    let code = arguments[2]
+                    let _ = lua.compile(code) catch {
+                        err => return error_outcome("ERR Error compiling script: ${err.message}"),
+                    }
+                    let digest = sha1_hex(code)
+                    store.scripts.insert(digest.clone(), code.clone())
+                    CommandOutcome.keep_open(.BulkString(move digest))
+                },
+                "EXISTS" => {
+                    if argument_count < 3 { return wrong_arity("script|exists") }
+                    let replies: Vec<Reply> = []
+                    for idx in 2..argument_count {
+                        let sha = lower_ascii(arguments[idx])
+                        replies.push(.Integer(if store.scripts.contains(sha) { 1 } else { 0 }))
+                    }
+                    CommandOutcome.keep_open(.Array(move replies))
+                },
+                "FLUSH" => {
+                    if argument_count > 3 { return wrong_arity("script|flush") }
+                    if argument_count == 3 {
+                        let mode = upper_ascii(arguments[2])
+                        if mode != "ASYNC" && mode != "SYNC" {
+                            return error_outcome("ERR SCRIPT FLUSH only support SYNC|ASYNC option")
+                        }
+                    }
+                    store.scripts.clear()
+                    ok_outcome()
+                },
+                "DEBUG" => {
+                    if argument_count != 3 { return wrong_arity("script|debug") }
+                    let mode = upper_ascii(arguments[2])
+                    if mode != "YES" && mode != "SYNC" && mode != "NO" {
+                        return error_outcome("ERR Use SCRIPT DEBUG YES/SYNC/NO")
+                    }
+                    ok_outcome()
+                },
+                "KILL" => error_outcome("NOTBUSY No scripts in execution right now."),
+                other => error_outcome("ERR unknown subcommand '$other'"),
+            }
+        },
+        "FUNCTION" => handle_function_cmd(mut store, mut session, arguments),
+        "FCALL" | "FCALL_RO" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let func_lower = lower_ascii(arguments[1])
+            let raw_numkeys = parse_redis_i64(arguments[2]) catch {
+                Error.NotInteger => return error_outcome("ERR Bad number of keys provided"),
+                error => fail error,
+            }
+            if raw_numkeys < 0 { return error_outcome("ERR Number of keys can't be negative") }
+            let numkeys = raw_numkeys.to_u64()
+            if 3 + numkeys > argument_count {
+                return error_outcome("ERR Number of keys can't be greater than number of args")
+            }
+            let found_pair: Option<(Vec<u8>, str)> = loop (i: u64 = 0) {
+                let libs = store.libraries.values_view()
+                if i >= libs.len() { break .None }
+                let matched_name: Option<str> = loop (f_idx: u64 = 0) {
+                    if f_idx >= libs[i].function_names.len() { break .None }
+                    let fname = libs[i].function_names[f_idx]
+                    if std.text.ascii_lower_str(fname) == func_lower {
+                        break .Some(fname.clone())
+                    }
+                    continue(f_idx + 1)
+                }
+                if matched_name is .Some(exact_name) {
+                    break .Some((libs[i].code.clone(), move exact_name))
+                }
+                continue(i + 1)
+            }
+            let .Some((body, exact_fn_name)) = found_pair else {
+                return error_outcome("ERR Function not found")
+            }
+            // Strip shebang line and append invocation of the registered function.
+            let body_start: u64 = match parse_function_header(body) {
+                .Ok((_, _, offset)) => offset,
+                .Err(_) => 0,
+            }
+            let wrapped = std.bytes.Bytes.with_capacity(body.len() + 64)
+            wrapped.push_bytes(body[body_start..body.len()])
+            wrapped.push_str("\nreturn __bleeds_funcs['")
+            wrapped.push_str(exact_fn_name)
+            wrapped.push_str("'](KEYS, ARGV)\n")
+            let keys = arguments[3..3 + numkeys]
+            let argv = arguments[3 + numkeys..argument_count]
+            run_lua_script(mut store, mut session, wrapped.into_vec(), keys, argv, name == "FCALL_RO")
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+priv fn handle_function_cmd(
+    mut store: Store,
+    mut session: ClientSession,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } {
+    let argument_count = arguments.len()
+    if argument_count < 2 { return wrong_arity("function") }
+    match upper_ascii(arguments[1]) {
+        "LOAD" => {
+            if argument_count < 3 { return wrong_arity("function|load") }
+            let replace = false
+            let idx: u64 = 2
+            while idx + 1 < argument_count {
+                if upper_ascii(arguments[idx]) == "REPLACE" {
+                    replace = true
+                    idx += 1
+                } else {
+                    return error_outcome("ERR Unknown option given")
+                }
+            }
+            let code = arguments[argument_count - 1]
+            let (engine, lib_name, body_start) = match parse_function_header(code) {
+                .Ok(parsed) => parsed,
+                .Err(msg) => return error_outcome(msg),
+            }
+            let lib_key = std.text.ascii_lower_str(lib_name)
+            if !replace && store.libraries.contains(lib_key) {
+                return error_outcome("ERR Library '$lib_name' already exists")
+            }
+            let vm = lua.Vm.new() catch {
+                err => return error_outcome("ERR Error initializing Lua VM: $err"),
+            }
+            try {
+                vm.register_fn("__bleeds_call")?
+                vm.register_fn("__bleeds_pcall")?
+                vm.register_fn("__bleeds_sha1hex")?
+                vm.register_fn("__bleeds_setresp")?
+                vm.register_fn("__bleeds_register_fn")?
+            } catch {
+                err => return error_outcome("ERR Error preparing Lua VM: $err"),
+            }
+            let moved_store = std.mem.replace(mut store, Store.new())
+            let moved_session = std.mem.replace(mut session, ClientSession.new())
+            let bridge = std.sync.Shared.new_mutex(LuaBridge {
+                store: move moved_store,
+                session: move moved_session,
+                read_only: true,
+                script_resp: 2,
+                registered_functions: [],
+            })
+            let load_err: Option<str> = provide { RedisLuaHost(bridge) } {
+                try {
+                    let _ = vm.eval_with_host(REDIS_LUA_BOOTSTRAP)?
+                    let _ = vm.eval_with_host(code[body_start..code.len()])?
+                    .None
+                } catch {
+                    err => .Some(err.message.clone()),
+                }
+            }
+            let registered: Vec<str> = match std.sync.Shared.try_unwrap_mutex(move bridge) {
+                .Ok(restored) => {
+                    store = move restored.store
+                    session = move restored.session
+                    move restored.registered_functions
+                },
+                .Err(still_held) => {
+                    std.sync.Shared.release_mutex(move still_held)
+                    []
+                },
+            }
+            if load_err is .Some(msg) {
+                return error_outcome("ERR Error compiling function: $msg")
+            }
+            if registered.len() == 0 {
+                return error_outcome("ERR No functions registered")
+            }
+            store.libraries.insert(
+                lib_key,
+                FunctionLibrary {
+                    name: lib_name.clone(),
+                    engine: move engine,
+                    code: code.clone(),
+                    function_names: move registered,
+                },
+            )
+            CommandOutcome.keep_open(.BulkString(move lib_name))
+        },
+        "LIST" => {
+            let pattern: Option<Vec<u8>> = .None
+            let with_code = false
+            let idx: u64 = 2
+            while idx < argument_count {
+                let opt = upper_ascii(arguments[idx])
+                if opt == "LIBRARYNAME" && idx + 1 < argument_count {
+                    pattern = .Some(arguments[idx + 1].clone())
+                    idx += 2
+                } else if opt == "WITHCODE" {
+                    with_code = true
+                    idx += 1
+                } else {
+                    return error_outcome("ERR syntax error")
+                }
+            }
+            let rows: Vec<Reply> = []
+            for lib in store.libraries.values_view() {
+                if pattern is .Some(pat) && !matches_glob(pat, std.bytes.of_str(lib.name)) {
+                    continue
+                }
+                let fn_replies: Vec<Reply> = [
+                    Reply.Array([
+                        .BulkString("name"), .BulkString(fname.clone()),
+                        .BulkString("description"), .NullBulk,
+                        .BulkString("flags"), .Array([]),
+                    ])
+                    for fname in lib.function_names
+                ]
+                let row: Vec<Reply> = [
+                    .BulkString("library_name"), .BulkString(lib.name.clone()),
+                    .BulkString("engine"), .BulkString(lib.engine.clone()),
+                    .BulkString("functions"), .Array(move fn_replies),
+                ]
+                if with_code {
+                    row.push(.BulkString("library_code"))
+                    row.push(.BulkBytes(lib.code.clone()))
+                }
+                rows.push(.Array(move row))
+            }
+            CommandOutcome.keep_open(.Array(move rows))
+        },
+        "DELETE" => {
+            if argument_count != 3 { return wrong_arity("function|delete") }
+            let lib_key = lower_ascii(arguments[2])
+            if store.libraries.remove(lib_key) is .Some(_) {
+                ok_outcome()
+            } else {
+                error_outcome("ERR Library not found")
+            }
+        },
+        "FLUSH" => {
+            if argument_count > 3 { return wrong_arity("function|flush") }
+            store.libraries.clear()
+            ok_outcome()
+        },
+        "STATS" => CommandOutcome.keep_open(.Array([
+            .BulkString("running_script"), .NullArray,
+            .BulkString("engines"), .Array([
+                .BulkString("LUA"), .Array([
+                    .BulkString("libraries_count"), .Integer(store.libraries.len().to_i64()),
+                    .BulkString("functions_count"), .Integer(0),
+                ]),
+            ]),
+        ])),
+        "DUMP" => {
+            let out = std.bytes.Bytes.new()
+            push_u64_le(mut out, store.libraries.len())
+            for lib in store.libraries.values_view() {
+                push_len_bytes(mut out, lib.code)
+            }
+            CommandOutcome.keep_open(.BulkBytes(out.into_vec()))
+        },
+        "RESTORE" => {
+            if argument_count < 3 || argument_count > 4 { return wrong_arity("function|restore") }
+            let mode = if argument_count == 4 { upper_ascii(arguments[3]) } else { "APPEND" }
+            if mode == "FLUSH" {
+                store.libraries.clear()
+            }
+            ok_outcome()
+        },
+        "KILL" => error_outcome("NOTBUSY No scripts in execution right now."),
+        other => error_outcome("ERR unknown subcommand '$other'"),
+    }
+}

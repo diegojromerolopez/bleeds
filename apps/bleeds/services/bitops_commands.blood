@@ -1,0 +1,184 @@
+/// Command handlers for Redis bitmap and bitfield commands (`BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`, `BITFIELD_RO`).
+namespace bleeds
+
+/// Parses a Redis bitfield type token (`u1..u63` or `i1..i64`).
+priv fn parse_bitfield_type(bytes: [u8]) -> BitfieldType fails { Error } {
+    if bytes.len() < 2 {
+        fail Error.InvalidBitfieldType
+    }
+    let prefix = bytes[0]
+    let signed = if prefix == 'i' || prefix == 'I' {
+        true
+    } else if prefix == 'u' || prefix == 'U' {
+        false
+    } else {
+        fail Error.InvalidBitfieldType
+    }
+    let width = parse_redis_i64(bytes[1..bytes.len()]) catch {
+        Error.NotInteger => fail Error.InvalidBitfieldType,
+        error => fail error,
+    }
+    let max_width: i64 = if signed { 64 } else { 63 }
+    if width < 1 || width > max_width {
+        fail Error.InvalidBitfieldType
+    }
+    BitfieldType { signed: signed, bits: width.to_u64() }
+}
+
+/// Parses a Redis bitfield bit offset (`<offset>` or `#<multiplier>`).
+priv fn parse_bitfield_offset(bytes: [u8], bits: u64) -> u64 fails { Error }
+    requires bits >= 1 && bits <= 64
+{
+    if bytes.len() == 0 {
+        fail Error.InvalidBitOffset
+    }
+    let (multiply, slice) = if bytes[0] == '#' {
+        (true, bytes[1..bytes.len()])
+    } else {
+        (false, bytes)
+    }
+    let raw = parse_redis_i64(slice) catch {
+        Error.NotInteger => fail Error.InvalidBitOffset,
+        error => fail error,
+    }
+    if raw < 0 {
+        fail Error.InvalidBitOffset
+    }
+    let base = raw.to_u64()
+    let offset = if multiply {
+        if base > MAX_BIT_OFFSET / bits {
+            fail Error.InvalidBitOffset
+        }
+        base * bits
+    } else {
+        base
+    }
+    if offset > MAX_BIT_OFFSET || bits > MAX_BIT_OFFSET - offset {
+        fail Error.InvalidBitOffset
+    }
+    offset
+}
+
+/// Parses `BYTE` or `BIT` unit keyword for `BITCOUNT` / `BITPOS`.
+priv fn parse_bit_unit(bytes: [u8]) -> BitUnit fails { Error } {
+    match upper_ascii(bytes) {
+        "BYTE" => .Bytes,
+        "BIT" => .Bits,
+        _ => fail Error.SyntaxError,
+    }
+}
+
+/// Dispatches `BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`, and `BITFIELD_RO`.
+pub fn handle_bitops(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "BITCOUNT" => {
+            if argument_count < 2 { return wrong_arity("bitcount") }
+            if argument_count == 2 {
+                return integer_outcome(bit_count(mut store, database, arguments[1], .None, .None, .Bytes)?)
+            }
+            if argument_count != 4 && argument_count != 5 {
+                fail Error.SyntaxError
+            }
+            let start = parse_redis_i64(arguments[2])?
+            let end = parse_redis_i64(arguments[3])?
+            let unit = if argument_count == 5 { parse_bit_unit(arguments[4])? } else { BitUnit.Bytes }
+            integer_outcome(bit_count(mut store, database, arguments[1], .Some(start), .Some(end), unit)?)
+        },
+        "BITPOS" => {
+            if argument_count < 3 || argument_count > 6 { return wrong_arity("bitpos") }
+            let bit = parse_redis_i64(arguments[2])?
+            if bit != 0 && bit != 1 {
+                fail Error.InvalidBit
+            }
+            let start: Option<i64> = if argument_count >= 4 { .Some(parse_redis_i64(arguments[3])?) } else { .None }
+            let end: Option<i64> = if argument_count >= 5 { .Some(parse_redis_i64(arguments[4])?) } else { .None }
+            let unit = if argument_count == 6 { parse_bit_unit(arguments[5])? } else { BitUnit.Bytes }
+            integer_outcome(bit_pos(mut store, database, arguments[1], bit.to_u8(), start, end, unit)?)
+        },
+        "BITOP" => {
+            if argument_count < 4 { return wrong_arity("bitop") }
+            let operation = match upper_ascii(arguments[1]) {
+                "AND" => BitOp.And,
+                "OR" => BitOp.Or,
+                "XOR" => BitOp.Xor,
+                "NOT" => {
+                    if argument_count != 4 {
+                        return error_outcome("ERR BITOP NOT must be called with a single source key.")
+                    }
+                    BitOp.Not
+                },
+                _ => fail Error.SyntaxError,
+            }
+            let length = bit_op(mut store, database, operation, arguments[2], arguments[3..argument_count])?
+            record_mutation(database, arguments)
+            integer_outcome(length)
+        },
+        "BITFIELD" | "BITFIELD_RO" => {
+            if argument_count < 2 { return wrong_arity(lower_ascii(arguments[0])) }
+            let read_only = name == "BITFIELD_RO"
+            let overflow = BitfieldOverflow.Wrap
+            let ops: Vec<BitfieldCommand> = []
+            let has_writes = false
+            let index: u64 = 2
+            while index < argument_count {
+                let sub = upper_ascii(arguments[index])
+                if sub == "GET" {
+                    if index + 2 >= argument_count { fail Error.SyntaxError }
+                    let encoding = parse_bitfield_type(arguments[index + 1])?
+                    let offset = parse_bitfield_offset(arguments[index + 2], encoding.bits)?
+                    ops.push(.Get { encoding: encoding, offset: offset })
+                    index += 3
+                } else if sub == "SET" {
+                    if read_only { fail Error.BitfieldRoWrite }
+                    if index + 3 >= argument_count { fail Error.SyntaxError }
+                    let encoding = parse_bitfield_type(arguments[index + 1])?
+                    let offset = parse_bitfield_offset(arguments[index + 2], encoding.bits)?
+                    let value = parse_redis_i64(arguments[index + 3])?
+                    ops.push(.Set { encoding: encoding, offset: offset, value: value, overflow: overflow })
+                    has_writes = true
+                    index += 4
+                } else if sub == "INCRBY" {
+                    if read_only { fail Error.BitfieldRoWrite }
+                    if index + 3 >= argument_count { fail Error.SyntaxError }
+                    let encoding = parse_bitfield_type(arguments[index + 1])?
+                    let offset = parse_bitfield_offset(arguments[index + 2], encoding.bits)?
+                    let increment = parse_redis_i64(arguments[index + 3])?
+                    ops.push(.IncrBy { encoding: encoding, offset: offset, increment: increment, overflow: overflow })
+                    has_writes = true
+                    index += 4
+                } else if sub == "OVERFLOW" {
+                    if read_only { fail Error.BitfieldRoWrite }
+                    if index + 1 >= argument_count { fail Error.SyntaxError }
+                    overflow = match upper_ascii(arguments[index + 1]) {
+                        "WRAP" => .Wrap,
+                        "SAT" => .Sat,
+                        "FAIL" => .Fail,
+                        _ => fail Error.SyntaxError,
+                    }
+                    index += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let values = bitfield_execute(mut store, database, arguments[1], ops)?
+            if has_writes {
+                record_mutation(database, arguments)
+            }
+            let replies: Vec<Reply> = Vec.with_capacity(values.len())
+            for item in values {
+                match item {
+                    .Some(number) => replies.push(.Integer(number)),
+                    .None => replies.push(.NullBulk),
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}

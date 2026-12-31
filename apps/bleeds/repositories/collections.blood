@@ -488,6 +488,8 @@ pub fn list_pos(
 }
 
 /// Atomically pops from `source` (`source_side`) and pushes to `destination` (`destination_side`).
+/// Checks `source` existence first so blocking moves wait cleanly if `source` is absent,
+/// and validates `destination` type before popping so `source` is untouched on `WRONGTYPE`.
 pub fn list_move(
     mut store: Store,
     database: DbIndex,
@@ -496,6 +498,16 @@ pub fn list_move(
     source_side: ListSide,
     destination_side: ListSide,
 ) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, source) {
+        return .None
+    }
+    if store.databases[database].entries.index_of_slice_opt(source) is .Some(src_idx) {
+        if !(store.databases[database].entries.values_view()[src_idx].value is .List(_)) {
+            fail Error.WrongType
+        }
+    } else {
+        return .None
+    }
     if ensure_live(mut store, database, destination) {
         if store.databases[database].entries.index_of_slice_opt(destination) is .Some(index) {
             if !(store.databases[database].entries.values_view()[index].value is .List(_)) {
@@ -518,6 +530,9 @@ pub fn list_move(
         single_item,
         ListPushOptions { side: destination_side, only_if_exists: false },
     )?
+    if store.dirty_changes > 0 {
+        store.dirty_changes -= 1
+    }
     .Some(move moved)
 }
 
@@ -707,7 +722,7 @@ pub fn hash_incr_by_float(
     let updated = current + delta
     if updated.is_nan() || updated.is_infinite() {
         put_hash(mut store, database, key, move fields, expire_at)
-        fail Error.NotFloat
+        fail Error.ValueNaNOrInf
     }
     let formatted = format_redis_f64(updated)
     fields.insert(field.to_vec(), formatted.clone())
@@ -1020,7 +1035,7 @@ pub fn zset_add(
                 }
                 if raw_score.is_nan() {
                     put_zset(mut store, database, key, move scores, expire_at)
-                    fail Error.NotFloat
+                    fail Error.ResultingNaN
                 }
                 scores.insert(move member, raw_score)
                 added += 1
@@ -1036,7 +1051,7 @@ pub fn zset_add(
                 let new_score = if options.increment { old_score + raw_score } else { raw_score }
                 if new_score.is_nan() {
                     put_zset(mut store, database, key, move scores, expire_at)
-                    fail Error.NotFloat
+                    fail Error.ResultingNaN
                 }
                 let allowed = match options.condition {
                     .IfGreater | .IfPresentAndGreater => new_score > old_score,

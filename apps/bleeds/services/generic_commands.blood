@@ -1,0 +1,1113 @@
+/// Generic, introspection, serialization, scan, sort, and server admin command handlers.
+namespace bleeds
+
+/// Magic header for `DUMP`/`RESTORE` binary payloads.
+priv const DUMP_MAGIC_0: u8 = 'B'
+priv const DUMP_MAGIC_1: u8 = 'L'
+priv const DUMP_MAGIC_2: u8 = 'D'
+priv const DUMP_MAGIC_3: u8 = 'S'
+priv const DUMP_VERSION: u8 = 1
+
+/// Computes a 64-bit FNV-1a checksum over `data` for `DUMP`/`RESTORE` integrity checks.
+@overflow(wrap)
+priv fn dump_checksum(data: [u8]) -> u64 {
+    let hash: u64 = 14_695_981_039_346_656_037
+    for byte in data {
+        hash = (hash ^ byte.to_u64()) * 1_099_511_628_211
+    }
+    hash
+}
+
+pub fn push_u64_le(mut out: std.bytes.Bytes, value: u64) {
+    for shift in 0..8 {
+        out.push_byte(((value >> (shift * 8)) & 255).to_u8())
+    }
+}
+
+priv fn read_u64_le(data: [u8], offset: u64) -> Option<u64> {
+    if offset + 8 > data.len() {
+        return .None
+    }
+    let result: u64 = 0
+    for shift in 0..8 {
+        result = result | (data[offset + shift].to_u64() << (shift * 8))
+    }
+    .Some(result)
+}
+
+pub fn push_len_bytes(mut out: std.bytes.Bytes, payload: [u8]) {
+    push_u64_le(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+priv fn read_len_bytes(data: [u8], mut offset: u64) -> Option<Vec<u8>> {
+    let .Some(length) = read_u64_le(data, offset) else { return .None }
+    offset += 8
+    if length > data.len() - offset {
+        return .None
+    }
+    let slice = data[offset..offset + length].to_vec()
+    offset += length
+    .Some(move slice)
+}
+
+/// Serializes `value` into a checksummed binary `DUMP` payload.
+pub fn serialize_value_dump(value: Value) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte(DUMP_MAGIC_0)
+    out.push_byte(DUMP_MAGIC_1)
+    out.push_byte(DUMP_MAGIC_2)
+    out.push_byte(DUMP_MAGIC_3)
+    out.push_byte(DUMP_VERSION)
+    match value {
+        .String(bytes) => {
+            out.push_byte(0)
+            push_len_bytes(mut out, bytes)
+        },
+        .List(items) => {
+            out.push_byte(1)
+            push_u64_le(mut out, items.len())
+            for item in items {
+                push_len_bytes(mut out, item)
+            }
+        },
+        .Hash(fields) => {
+            out.push_byte(2)
+            let keys = fields.keys_view()
+            let values = fields.values_view()
+            push_u64_le(mut out, keys.len())
+            for index in 0..keys.len() {
+                push_len_bytes(mut out, keys[index])
+                push_len_bytes(mut out, values[index])
+            }
+        },
+        .Set(members) => {
+            out.push_byte(3)
+            let keys = members.keys_view()
+            push_u64_le(mut out, keys.len())
+            for index in 0..keys.len() {
+                push_len_bytes(mut out, keys[index])
+            }
+        },
+        .ZSet(scores) => {
+            out.push_byte(4)
+            let keys = scores.keys_view()
+            let values = scores.values_view()
+            push_u64_le(mut out, keys.len())
+            for index in 0..keys.len() {
+                push_len_bytes(mut out, keys[index])
+                push_u64_le(mut out, values[index].to_bits())
+            }
+        },
+        .Stream(stream) => {
+            out.push_byte(5)
+            push_u64_le(mut out, stream.last_id.ms)
+            push_u64_le(mut out, stream.last_id.seq)
+            push_u64_le(mut out, stream.entries_added)
+            push_u64_le(mut out, stream.entries.len())
+            for entry in stream.entries {
+                push_u64_le(mut out, entry.id.ms)
+                push_u64_le(mut out, entry.id.seq)
+                push_u64_le(mut out, entry.fields.len())
+                for pair in entry.fields {
+                    push_len_bytes(mut out, pair.0)
+                    push_len_bytes(mut out, pair.1)
+                }
+            }
+        },
+    }
+    let checksum = dump_checksum(out)
+    push_u64_le(mut out, checksum)
+    out.into_vec()
+}
+
+/// Deserializes and verifies a `DUMP` payload produced by `serialize_value_dump`.
+pub fn deserialize_value_dump(payload: [u8]) -> Value fails { Error } {
+    if payload.len() < 14 {
+        fail Error.InvalidDump
+    }
+    if payload[0] != DUMP_MAGIC_0
+        || payload[1] != DUMP_MAGIC_1
+        || payload[2] != DUMP_MAGIC_2
+        || payload[3] != DUMP_MAGIC_3
+        || payload[4] != DUMP_VERSION
+    {
+        fail Error.InvalidDump
+    }
+    let body_end = payload.len() - 8
+    let expected = dump_checksum(payload[0..body_end])
+    let .Some(stored) = read_u64_le(payload, body_end) else {
+        fail Error.InvalidDump
+    }
+    if expected != stored {
+        fail Error.InvalidDump
+    }
+    let body = payload[0..body_end]
+    let tag = body[5]
+    let cursor: u64 = 6
+    let value: Value = match tag {
+        0 => {
+            let .Some(bytes) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+            .String(move bytes)
+        },
+        1 => {
+            let .Some(count) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let items: Vec<Vec<u8>> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let .Some(item) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+                items.push(move item)
+            }
+            .List(move items)
+        },
+        2 => {
+            let .Some(count) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let fields: Map<Vec<u8>, Vec<u8>> = Map.new()
+            for _ in 0..count {
+                let .Some(field) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+                let .Some(val) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+                fields.insert(move field, move val)
+            }
+            .Hash(move fields)
+        },
+        3 => {
+            let .Some(count) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let members: Map<Vec<u8>, bool> = Map.new()
+            for _ in 0..count {
+                let .Some(member) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+                members.insert(move member, true)
+            }
+            .Set(move members)
+        },
+        4 => {
+            let .Some(count) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let scores: Map<Vec<u8>, f64> = Map.new()
+            for _ in 0..count {
+                let .Some(member) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+                let .Some(bits) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+                cursor += 8
+                scores.insert(move member, f64.from_bits(bits))
+            }
+            .ZSet(move scores)
+        },
+        5 => {
+            let .Some(last_ms) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let .Some(last_seq) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let .Some(added) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let .Some(count) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+            cursor += 8
+            let entries: Vec<StreamEntry> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let .Some(ms) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+                cursor += 8
+                let .Some(seq) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+                cursor += 8
+                let .Some(field_count) = read_u64_le(body, cursor) else { fail Error.InvalidDump }
+                cursor += 8
+                let fields: Vec<(Vec<u8>, Vec<u8>)> = Vec.with_capacity(field_count)
+                for _ in 0..field_count {
+                    let .Some(k) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+                    let .Some(v) = read_len_bytes(body, mut cursor) else { fail Error.InvalidDump }
+                    fields.push((move k, move v))
+                }
+                entries.push(StreamEntry { id: StreamId { ms: ms, seq: seq }, fields: move fields })
+            }
+            .Stream(StreamData {
+                entries: move entries,
+                last_id: StreamId { ms: last_ms, seq: last_seq },
+                max_deleted_id: STREAM_ID_ZERO,
+                entries_added: added,
+                groups: [],
+            })
+        },
+        _ => fail Error.InvalidDump,
+    }
+    if cursor != body_end {
+        fail Error.InvalidDump
+    }
+    value
+}
+
+// ---------------------------------------------------------------------------
+// Cursor-based SCAN / HSCAN / SSCAN / ZSCAN
+// ---------------------------------------------------------------------------
+
+/// Parses common `SCAN` cursor and `[MATCH pattern] [COUNT count] [TYPE type]` options.
+priv struct ScanOptions {
+    cursor: u64
+    pattern: Vec<u8>
+    count: u64
+    type_filter: Option<str>
+}
+
+priv fn parse_scan_options(
+    arguments: [Vec<u8>],
+    cursor_index: u64,
+    allow_type: bool,
+) -> ScanOptions fails { Error } {
+    let raw_cursor = parse_redis_i64(arguments[cursor_index]) catch {
+        Error.NotInteger => fail Error.SyntaxError,
+        error => fail error,
+    }
+    if raw_cursor < 0 {
+        fail Error.SyntaxError
+    }
+    let pattern: Vec<u8> = b"*"
+    let count: u64 = 10
+    let type_filter: Option<str> = .None
+    let index = cursor_index + 1
+    while index < arguments.len() {
+        let option = upper_ascii(arguments[index])
+        if option == "MATCH" && index + 1 < arguments.len() {
+            pattern = arguments[index + 1].clone()
+            index += 2
+        } else if option == "COUNT" && index + 1 < arguments.len() {
+            let parsed = parse_redis_i64(arguments[index + 1])?
+            if parsed <= 0 {
+                fail Error.SyntaxError
+            }
+            count = parsed.to_u64()
+            index += 2
+        } else if allow_type && option == "TYPE" && index + 1 < arguments.len() {
+            type_filter = .Some(lower_ascii(arguments[index + 1]))
+            index += 2
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    ScanOptions {
+        cursor: raw_cursor.to_u64(),
+        pattern: move pattern,
+        count: count,
+        type_filter: move type_filter,
+    }
+}
+
+priv fn format_u64_str(value: u64) -> str {
+    let text = ""
+    std.text.push_u64(mut text, value)
+    text
+}
+
+/// Number of invariant hash buckets used by cursor-based `SCAN`/`HSCAN`/`SSCAN`/`ZSCAN`.
+priv const SCAN_BUCKET_COUNT: u64 = 256
+
+/// Maps a key or member deterministically to an invariant bucket in `0..SCAN_BUCKET_COUNT`.
+priv fn scan_bucket_for(bytes: [u8]) -> u64
+    ensures { bucket => bucket < SCAN_BUCKET_COUNT }
+{
+    dump_checksum(bytes) % SCAN_BUCKET_COUNT
+}
+
+/// Handles `COMMAND GETKEYS <cmd> [arg ...]` for key-extraction introspection.
+pub fn handle_command_getkeys(subcommand_args: [Vec<u8>]) -> CommandOutcome {
+    if subcommand_args.len() == 0 {
+        return error_outcome("ERR Invalid arguments specified for command")
+    }
+    let cmd = upper_ascii(subcommand_args[0])
+    let keys: Vec<Reply> = []
+    if cmd == "SORT" || cmd == "SORT_RO" {
+        if subcommand_args.len() < 2 {
+            return error_outcome("ERR Invalid number of arguments specified for command")
+        }
+        keys.push(.BulkBytes(subcommand_args[1].clone()))
+        if cmd == "SORT" {
+            let last_store: Option<Vec<u8>> = .None
+            let idx: u64 = 2
+            while idx < subcommand_args.len() {
+                let opt = upper_ascii(subcommand_args[idx])
+                if opt == "STORE" && idx + 1 < subcommand_args.len() {
+                    last_store = .Some(subcommand_args[idx + 1].clone())
+                    idx += 2
+                } else if (opt == "BY" || opt == "GET") && idx + 1 < subcommand_args.len() {
+                    idx += 2
+                } else if opt == "LIMIT" && idx + 2 < subcommand_args.len() {
+                    idx += 3
+                } else {
+                    idx += 1
+                }
+            }
+            if last_store is .Some(dest) {
+                keys.push(.BulkBytes(move dest))
+            }
+        }
+    } else if subcommand_args.len() >= 2 {
+        keys.push(.BulkBytes(subcommand_args[1].clone()))
+    }
+    CommandOutcome.keep_open(.Array(move keys))
+}
+
+/// Handles `SCAN cursor [MATCH pattern] [COUNT count] [TYPE type]`.
+pub fn handle_scan(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    if arguments.len() < 2 { return wrong_arity("scan") }
+    let options = parse_scan_options(arguments, 1, true) catch {
+        Error.SyntaxError => return error_outcome("ERR syntax error"),
+        error => fail error,
+    }
+    purge_expired(mut store, database)
+    if options.cursor >= SCAN_BUCKET_COUNT {
+        return CommandOutcome.keep_open(.Array([.BulkString("0"), .Array([])]))
+    }
+    let all_keys = store.databases[database].entries.keys_view()
+    let cursor = options.cursor
+    let scanned: u64 = 0
+    let batch: Vec<Reply> = []
+    let max_buckets_per_call = std.num.max(options.count, 1) * 4
+    let buckets_visited: u64 = 0
+    while cursor < SCAN_BUCKET_COUNT && scanned < options.count && buckets_visited < max_buckets_per_call {
+        for index in 0..all_keys.len() {
+            let key = all_keys[index]
+            if scan_bucket_for(key) != cursor {
+                continue
+            }
+            scanned += 1
+            if !matches_glob(options.pattern, key) {
+                continue
+            }
+            if options.type_filter is .Some(expected_type) {
+                if store.databases[database].entries.values_view()[index].value.type_name() != expected_type {
+                    continue
+                }
+            }
+            batch.push(.BulkBytes(key.clone()))
+        }
+        cursor += 1
+        buckets_visited += 1
+    }
+    let next_cursor: u64 = if cursor >= SCAN_BUCKET_COUNT { 0 } else { cursor }
+    CommandOutcome.keep_open(.Array([.BulkString(format_u64_str(next_cursor)), .Array(move batch)]))
+}
+
+/// Handles `HSCAN`, `SSCAN`, and `ZSCAN` with deletion-safe bucket cursor pagination and `MATCH`/`COUNT`.
+pub fn handle_collection_scan(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    if arguments.len() < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+    let options = parse_scan_options(arguments, 2, false)?
+    let key = arguments[1]
+    if options.cursor >= SCAN_BUCKET_COUNT {
+        return CommandOutcome.keep_open(.Array([.BulkString("0"), .Array([])]))
+    }
+    let max_buckets_per_call = std.num.max(options.count, 1) * 4
+    if name == "SSCAN" {
+        let members = set_members(mut store, database, key)?
+        let cursor = options.cursor
+        let scanned: u64 = 0
+        let buckets_visited: u64 = 0
+        let batch: Vec<Reply> = []
+        while cursor < SCAN_BUCKET_COUNT && scanned < options.count && buckets_visited < max_buckets_per_call {
+            for member in members {
+                if scan_bucket_for(member) != cursor { continue }
+                scanned += 1
+                if matches_glob(options.pattern, member) {
+                    batch.push(.BulkBytes(member.clone()))
+                }
+            }
+            cursor += 1
+            buckets_visited += 1
+        }
+        let next_cursor: u64 = if cursor >= SCAN_BUCKET_COUNT { 0 } else { cursor }
+        return CommandOutcome.keep_open(.Array([.BulkString(format_u64_str(next_cursor)), .Array(move batch)]))
+    }
+    if name == "HSCAN" {
+        let flat = hash_entries(mut store, database, key, .KeysAndValues)?
+        let pair_count = flat.len() / 2
+        let cursor = options.cursor
+        let scanned: u64 = 0
+        let buckets_visited: u64 = 0
+        let batch: Vec<Reply> = []
+        while cursor < SCAN_BUCKET_COUNT && scanned < options.count && buckets_visited < max_buckets_per_call {
+            for index in 0..pair_count {
+                let field = flat[index * 2]
+                if scan_bucket_for(field) != cursor { continue }
+                scanned += 1
+                if matches_glob(options.pattern, field) {
+                    batch.push(.BulkBytes(field.clone()))
+                    batch.push(.BulkBytes(flat[index * 2 + 1].clone()))
+                }
+            }
+            cursor += 1
+            buckets_visited += 1
+        }
+        let next_cursor: u64 = if cursor >= SCAN_BUCKET_COUNT { 0 } else { cursor }
+        return CommandOutcome.keep_open(.Array([.BulkString(format_u64_str(next_cursor)), .Array(move batch)]))
+    }
+    let entries = zset_sorted_entries(mut store, database, key)?
+    let cursor = options.cursor
+    let scanned: u64 = 0
+    let buckets_visited: u64 = 0
+    let batch: Vec<Reply> = []
+    while cursor < SCAN_BUCKET_COUNT && scanned < options.count && buckets_visited < max_buckets_per_call {
+        for entry in entries {
+            if scan_bucket_for(entry.member) != cursor { continue }
+            scanned += 1
+            if matches_glob(options.pattern, entry.member) {
+                batch.push(.BulkBytes(entry.member.clone()))
+                batch.push(.BulkBytes(format_redis_f64(entry.score)))
+            }
+        }
+        cursor += 1
+        buckets_visited += 1
+    }
+    let next_cursor: u64 = if cursor >= SCAN_BUCKET_COUNT { 0 } else { cursor }
+    CommandOutcome.keep_open(.Array([.BulkString(format_u64_str(next_cursor)), .Array(move batch)]))
+}
+
+/// Handles `HRANDFIELD key [count [WITHVALUES]]`.
+pub fn handle_hrandfield(
+    mut store: Store,
+    session: ClientSession,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 2 || argument_count > 4 { return wrong_arity("hrandfield") }
+    let database = session.selected_database
+    let flat = hash_entries(mut store, database, arguments[1], .KeysAndValues)?
+    let pair_count = flat.len() / 2
+    if argument_count == 2 {
+        if pair_count == 0 {
+            return CommandOutcome.keep_open(.NullBulk)
+        }
+        let pick = next_random_index(mut store, pair_count)
+        return CommandOutcome.keep_open(.BulkBytes(flat[pick * 2].clone()))
+    }
+    let raw_count = parse_redis_i64(arguments[2])?
+    let with_values = false
+    if argument_count == 4 {
+        if upper_ascii(arguments[3]) != "WITHVALUES" {
+            fail Error.SyntaxError
+        }
+        with_values = true
+    }
+    if raw_count == std.i64.MIN {
+        return error_outcome("ERR value is out of range")
+    }
+    let abs_count = raw_count.unsigned_abs()
+    if with_values && abs_count > 4_611_686_018_427_387_903 {
+        return error_outcome("ERR value is out of range")
+    }
+    if raw_count == 0 || pair_count == 0 {
+        return CommandOutcome.keep_open(.Array([]))
+    }
+    let selected_indices: Vec<u64> = []
+    if raw_count > 0 {
+        let pool: Vec<u64> = [index for index in 0..pair_count]
+        let take_count = std.num.min(abs_count, pair_count)
+        for _ in 0..take_count {
+            let pick = next_random_index(mut store, pool.len())
+            let chosen = pool.swap_remove(pick) ?? 0
+            selected_indices.push(chosen)
+        }
+    } else {
+        for _ in 0..abs_count {
+            selected_indices.push(next_random_index(mut store, pair_count))
+        }
+    }
+    let replies: Vec<Reply> = []
+    for chosen in selected_indices {
+        let field = flat[chosen * 2].clone()
+        let value = flat[chosen * 2 + 1].clone()
+        if with_values {
+            if session.protocol_version >= 3 {
+                replies.push(.Array([.BulkBytes(move field), .BulkBytes(move value)]))
+            } else {
+                replies.push(.BulkBytes(move field))
+                replies.push(.BulkBytes(move value))
+            }
+        } else {
+            replies.push(.BulkBytes(move field))
+        }
+    }
+    CommandOutcome.keep_open(.Array(move replies))
+}
+
+// ---------------------------------------------------------------------------
+// SORT and SORT_RO
+// ---------------------------------------------------------------------------
+
+/// Replaces the first `*` in `pattern` with `element`. Returns `(replaced, had_star)`.
+priv fn substitute_sort_pattern(pattern: [u8], element: [u8]) -> (Vec<u8>, bool) {
+    let star_index: Option<u64> = loop (index: u64 = 0) {
+        if index >= pattern.len() { break .None }
+        if pattern[index] == '*' { break .Some(index) }
+        continue(index + 1)
+    }
+    match star_index {
+        .None => (pattern.to_vec(), false),
+        .Some(pos) => {
+            let out = std.bytes.Bytes.with_capacity(pattern.len() - 1 + element.len())
+            out.push_bytes(pattern[0..pos])
+            out.push_bytes(element)
+            out.push_bytes(pattern[pos + 1..pattern.len()])
+            (out.into_vec(), true)
+        },
+    }
+}
+
+/// Looks up a `SORT` external key or hash field (`pattern` with optional `->field` after `*`).
+priv fn lookup_sort_external(
+    mut store: Store,
+    database: DbIndex,
+    pattern: [u8],
+    element: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if pattern.len() == 1 && pattern[0] == '#' {
+        return .Some(element.to_vec())
+    }
+    let (substituted, had_star) = substitute_sort_pattern(pattern, element)
+    if !had_star {
+        return .None
+    }
+    // Check for `->` separator with a non-empty field name after it.
+    let arrow_pos: Option<u64> = loop (index: u64 = 0) {
+        if index + 1 >= substituted.len() { break .None }
+        if substituted[index] == '-' && substituted[index + 1] == '>' {
+            break .Some(index)
+        }
+        continue(index + 1)
+    }
+    if arrow_pos is .Some(pos) && pos + 2 < substituted.len() {
+        let hash_key = substituted[0..pos]
+        let field_name = substituted[pos + 2..substituted.len()]
+        hash_get(mut store, database, hash_key, field_name) catch {
+            Error.WrongType => .None,
+            error => fail error,
+        }
+    } else {
+        get_string(mut store, database, substituted) catch {
+            Error.WrongType => .None,
+            error => fail error,
+        }
+    }
+}
+
+priv struct SortEntry {
+    element: Vec<u8>
+    score: f64
+    alpha_key: Vec<u8>
+}
+
+/// Handles `SORT` and `SORT_RO`.
+pub fn handle_sort(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 2 { return wrong_arity(lower_ascii(arguments[0])) }
+    let read_only = name == "SORT_RO"
+    let by_pattern: Option<Vec<u8>> = .None
+    let get_patterns: Vec<Vec<u8>> = []
+    let limit_offset: i64 = 0
+    let limit_count: i64 = -1
+    let descending = false
+    let alpha = false
+    let store_dest: Option<Vec<u8>> = .None
+    let index: u64 = 2
+    while index < argument_count {
+        let option = upper_ascii(arguments[index])
+        if option == "BY" && index + 1 < argument_count {
+            by_pattern = .Some(arguments[index + 1].clone())
+            index += 2
+        } else if option == "GET" && index + 1 < argument_count {
+            get_patterns.push(arguments[index + 1].clone())
+            index += 2
+        } else if option == "LIMIT" && index + 2 < argument_count {
+            limit_offset = parse_redis_i64(arguments[index + 1])?
+            limit_count = parse_redis_i64(arguments[index + 2])?
+            index += 3
+        } else if option == "ASC" {
+            descending = false
+            index += 1
+        } else if option == "DESC" {
+            descending = true
+            index += 1
+        } else if option == "ALPHA" {
+            alpha = true
+            index += 1
+        } else if option == "STORE" && index + 1 < argument_count {
+            if read_only { fail Error.SyntaxError }
+            store_dest = .Some(arguments[index + 1].clone())
+            index += 2
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    let key = arguments[1]
+    let elements: Vec<Vec<u8>> = []
+    let is_set = false
+    if ensure_live(mut store, database, key) {
+        if store.databases[database].entries.index_of_slice_opt(key) is .Some(entry_idx) {
+            match store.databases[database].entries.values_view()[entry_idx].value {
+                .List(items) => {
+                    for item in items { elements.push(item.clone()) }
+                },
+                .Set(members) => {
+                    is_set = true
+                    for member in members.keys_view() { elements.push(member.clone()) }
+                },
+                .ZSet(_) => {
+                    let sorted = zset_sorted_entries(mut store, database, key)?
+                    for item in sorted { elements.push(item.member.clone()) }
+                },
+                _ => fail Error.WrongType,
+            }
+        }
+    }
+    let dont_sort = match by_pattern {
+        .Some(pattern) => {
+            let (_, has_star) = substitute_sort_pattern(pattern, b"")
+            !has_star
+        },
+        .None => false,
+    }
+    let ordered: Vec<Vec<u8>> = if dont_sort {
+        if is_set && store_dest is .Some(_) {
+            elements.sort_by { left, right => left.cmp(right) }
+        }
+        if descending {
+            elements.reverse()
+        }
+        move elements
+    } else {
+        let sortable: Vec<SortEntry> = Vec.with_capacity(elements.len())
+        for element in elements {
+            let sort_value: Option<Vec<u8>> = match by_pattern {
+                .Some(pattern) => lookup_sort_external(mut store, database, pattern, element)?,
+                .None => .Some(element.clone()),
+            }
+            if alpha {
+                let key_bytes = sort_value ?? []
+                sortable.push(SortEntry { element: element.clone(), score: 0.0, alpha_key: move key_bytes })
+            } else {
+                let score: f64 = match sort_value {
+                    .None => 0.0,
+                    .Some(raw_bytes) => {
+                        if raw_bytes.len() == 0 {
+                            0.0
+                        } else {
+                            parse_redis_f64(raw_bytes, true) catch {
+                                Error.NotFloat => fail Error.SortFloatError,
+                                error => fail error,
+                            }
+                        }
+                    },
+                }
+                sortable.push(SortEntry { element: element.clone(), score: score, alpha_key: [] })
+            }
+        }
+        if alpha {
+            sortable.sort_by { left, right =>
+                let primary = left.alpha_key.cmp(right.alpha_key)
+                let tie = if primary == .Equal { left.element.cmp(right.element) } else { primary }
+                if descending {
+                    match tie { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                } else {
+                    tie
+                }
+            }
+        } else {
+            sortable.sort_by { left, right =>
+                let primary: Ordering = if left.score < right.score {
+                    .Less
+                } else if left.score > right.score {
+                    .Greater
+                } else {
+                    left.element.cmp(right.element)
+                }
+                if descending {
+                    match primary { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                } else {
+                    primary
+                }
+            }
+        }
+        [entry.element.clone() for entry in sortable]
+    }
+    let total = ordered.len()
+    let start_idx: u64 = if limit_offset <= 0 { 0 } else if limit_offset.to_u64() >= total { total } else { limit_offset.to_u64() }
+    let end_idx: u64 = if limit_count < 0 {
+        total
+    } else if limit_count == 0 {
+        start_idx
+    } else {
+        std.num.min(total, start_idx + limit_count.to_u64())
+    }
+    let sliced: Vec<Vec<u8>> = [ordered[pos].clone() for pos in start_idx..end_idx]
+    let output_replies: Vec<Reply> = []
+    let stored_items: Vec<Vec<u8>> = []
+    for element in sliced {
+        if get_patterns.len() == 0 {
+            if store_dest is .Some(_) {
+                stored_items.push(element.clone())
+            } else {
+                output_replies.push(.BulkBytes(element.clone()))
+            }
+        } else {
+            for pattern in get_patterns {
+                match lookup_sort_external(mut store, database, pattern, element)? {
+                    .Some(found) => {
+                        if store_dest is .Some(_) {
+                            stored_items.push(move found)
+                        } else {
+                            output_replies.push(.BulkBytes(move found))
+                        }
+                    },
+                    .None => {
+                        if store_dest is .Some(_) {
+                            stored_items.push([])
+                        } else {
+                            output_replies.push(.NullBulk)
+                        }
+                    },
+                }
+            }
+        }
+    }
+    match move store_dest {
+        .Some(destination) => {
+            let count = stored_items.len().to_i64()
+            if stored_items.len() == 0 {
+                let _ = store.databases[database].entries.remove(destination.clone())
+            } else {
+                store.databases[database].entries.insert(
+                    destination.clone(),
+                    Entry { value: .List(move stored_items), expire_at_ms: .None },
+                )
+            }
+            touch_revision(mut store, database, destination)
+            record_mutation(database, arguments)
+            integer_outcome(count)
+        },
+        .None => CommandOutcome.keep_open(.Array(move output_replies)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DUMP / RESTORE / OBJECT / MEMORY / Server Admin
+// ---------------------------------------------------------------------------
+
+/// Handles `DUMP`, `RESTORE`, `OBJECT`, `MEMORY`, `MIGRATE`, `WAIT`, `WAITAOF`.
+pub fn handle_generic_extended(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "DUMP" => {
+            if argument_count != 2 { return wrong_arity("dump") }
+            if !ensure_live(mut store, database, arguments[1]) {
+                return CommandOutcome.keep_open(.NullBulk)
+            }
+            let .Some(index) = store.databases[database].entries.index_of_slice_opt(arguments[1]) else {
+                return CommandOutcome.keep_open(.NullBulk)
+            }
+            let serialized = serialize_value_dump(store.databases[database].entries.values_view()[index].value)
+            CommandOutcome.keep_open(.BulkBytes(move serialized))
+        },
+        "RESTORE" => {
+            if argument_count < 4 { return wrong_arity("restore") }
+            let ttl = parse_redis_i64(arguments[2])?
+            if ttl < 0 {
+                return error_outcome("ERR Invalid TTL value, must be >= 0")
+            }
+            let replace = false
+            let abs_ttl = false
+            let has_idletime = false
+            let has_freq = false
+            let index: u64 = 4
+            while index < argument_count {
+                let option = upper_ascii(arguments[index])
+                if option == "REPLACE" {
+                    replace = true
+                    index += 1
+                } else if option == "ABSTTL" {
+                    abs_ttl = true
+                    index += 1
+                } else if option == "IDLETIME" && index + 1 < argument_count {
+                    let idle = parse_redis_i64(arguments[index + 1])?
+                    if idle < 0 {
+                        return error_outcome("ERR Invalid IDLETIME value, must be >= 0")
+                    }
+                    has_idletime = true
+                    index += 2
+                } else if option == "FREQ" && index + 1 < argument_count {
+                    let freq = parse_redis_i64(arguments[index + 1])?
+                    if freq < 0 || freq > 255 {
+                        return error_outcome("ERR Invalid FREQ value, must be >= 0 and <= 255")
+                    }
+                    has_freq = true
+                    index += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            if has_idletime && has_freq {
+                return error_outcome("ERR IDLETIME and FREQ cannot be used together")
+            }
+            let key = arguments[1]
+            let exists = ensure_live(mut store, database, key)
+            if exists && !replace {
+                fail Error.BusyKey
+            }
+            let restored = deserialize_value_dump(arguments[3])?
+            let now_ms = current_time_ms()
+            let expire_at: Option<i64> = if ttl == 0 {
+                .None
+            } else if abs_ttl {
+                .Some(ttl)
+            } else {
+                let deadline = std.i64.checked_add(now_ms, ttl) catch {
+                    std.Overflow => return error_outcome("ERR invalid expire time in 'restore' command"),
+                }
+                .Some(deadline)
+            }
+            if expire_at is .Some(deadline) && deadline <= now_ms {
+                if replace && exists {
+                    let _ = store.databases[database].entries.remove(key.clone())
+                    touch_revision(mut store, database, key)
+                }
+                return ok_outcome()
+            }
+            store.databases[database].entries.insert(
+                key.clone(),
+                Entry { value: move restored, expire_at_ms: expire_at },
+            )
+            touch_revision(mut store, database, key)
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
+        "OBJECT" => {
+            if argument_count < 2 { return wrong_arity("object") }
+            let sub = upper_ascii(arguments[1])
+            if sub == "HELP" {
+                return CommandOutcome.keep_open(.Array([
+                    .BulkString("OBJECT ENCODING <key>"),
+                    .BulkString("OBJECT REFCOUNT <key>"),
+                    .BulkString("OBJECT IDLETIME <key>"),
+                    .BulkString("OBJECT FREQ <key>"),
+                ]))
+            }
+            if argument_count != 3 { return wrong_arity("object") }
+            let key = arguments[2]
+            if !ensure_live(mut store, database, key) {
+                return CommandOutcome.keep_open(.NullBulk)
+            }
+            let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+                return CommandOutcome.keep_open(.NullBulk)
+            }
+            match sub {
+                "ENCODING" => {
+                    let encoding = match store.databases[database].entries.values_view()[index].value {
+                        .String(bytes) => {
+                            let is_int = try {
+                                let _ = parse_redis_i64(bytes)?
+                                true
+                            } catch {
+                                Error.NotInteger => false,
+                                error => fail error,
+                            }
+                            if is_int { "int" } else if bytes.len() <= 44 { "embstr" } else { "raw" }
+                        },
+                        .List(_) => "quicklist",
+                        .Hash(_) => "hashtable",
+                        .Set(_) => "hashtable",
+                        .ZSet(_) => "skiplist",
+                        .Stream(_) => "stream",
+                    }
+                    CommandOutcome.keep_open(.BulkString(encoding))
+                },
+                "REFCOUNT" => integer_outcome(1),
+                "IDLETIME" => integer_outcome(0),
+                "FREQ" => integer_outcome(1),
+                _ => error_outcome("ERR unknown subcommand '$sub'"),
+            }
+        },
+        "MEMORY" => {
+            if argument_count < 2 { return wrong_arity("memory") }
+            match upper_ascii(arguments[1]) {
+                "USAGE" => {
+                    if argument_count < 3 { return wrong_arity("memory|usage") }
+                    let key = arguments[2]
+                    if !ensure_live(mut store, database, key) {
+                        return CommandOutcome.keep_open(.NullBulk)
+                    }
+                    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+                        return CommandOutcome.keep_open(.NullBulk)
+                    }
+                    let base: u64 = 56 + key.len()
+                    let payload: u64 = match store.databases[database].entries.values_view()[index].value {
+                        .String(bytes) => bytes.len(),
+                        .List(items) => {
+                            let sum: u64 = 0
+                            for item in items { sum += item.len() + 16 }
+                            sum
+                        },
+                        .Hash(fields) => {
+                            let sum: u64 = 0
+                            let keys = fields.keys_view()
+                            let vals = fields.values_view()
+                            for idx in 0..keys.len() { sum += keys[idx].len() + vals[idx].len() + 32 }
+                            sum
+                        },
+                        .Set(members) => {
+                            let sum: u64 = 0
+                            for member in members.keys_view() { sum += member.len() + 24 }
+                            sum
+                        },
+                        .ZSet(scores) => {
+                            let sum: u64 = 0
+                            for member in scores.keys_view() { sum += member.len() + 40 }
+                            sum
+                        },
+                        .Stream(stream) => {
+                            let sum: u64 = 64
+                            for entry in stream.entries {
+                                sum += 32
+                                for pair in entry.fields { sum += pair.0.len() + pair.1.len() + 16 }
+                            }
+                            sum
+                        },
+                    }
+                    integer_outcome((base + payload).to_i64())
+                },
+                "DOCTOR" => CommandOutcome.keep_open(.BulkString("Sam, I have no memory problems")),
+                "MALLOC-STATS" => CommandOutcome.keep_open(.BulkString("bleeds allocator active")),
+                "STATS" => CommandOutcome.keep_open(.Array([
+                    .BulkString("peak.allocated"), .Integer(1_048_576),
+                    .BulkString("total.allocated"), .Integer(1_048_576),
+                    .BulkString("keys.count"), .Integer(database_size(mut store, database)),
+                ])),
+                "PURGE" => ok_outcome(),
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("MEMORY USAGE <key> [SAMPLES <count>]"),
+                    .BulkString("MEMORY DOCTOR"),
+                    .BulkString("MEMORY STATS"),
+                    .BulkString("MEMORY PURGE"),
+                ])),
+                other => error_outcome("ERR unknown subcommand '$other'"),
+            }
+        },
+        "WAIT" => {
+            if argument_count != 3 { return wrong_arity("wait") }
+            let _ = parse_redis_i64(arguments[1])?
+            let _ = parse_redis_i64(arguments[2])?
+            integer_outcome(0)
+        },
+        "WAITAOF" => {
+            if argument_count != 4 { return wrong_arity("waitaof") }
+            let _ = parse_redis_i64(arguments[1])?
+            let _ = parse_redis_i64(arguments[2])?
+            let _ = parse_redis_i64(arguments[3])?
+            CommandOutcome.keep_open(.Array([.Integer(1), .Integer(0)]))
+        },
+        "MIGRATE" => {
+            if argument_count < 6 { return wrong_arity("migrate") }
+            let _ = parse_redis_i64(arguments[4])?
+            let _ = parse_redis_i64(arguments[5])?
+            CommandOutcome.keep_open(.SimpleString("NOKEY"))
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+/// Handles extended server & connection commands (`AUTH`, `ROLE`, `LASTSAVE`, `SAVE`, `BGSAVE`,
+/// `BGREWRITEAOF`, `LATENCY`, `SLOWLOG`, `LOLWUT`, `RESET`, `MONITOR`, `REPLICAOF`, `SLAVEOF`, `SHUTDOWN`).
+pub fn handle_server_extended(
+    mut store: Store,
+    mut session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } {
+    let argument_count = arguments.len()
+    match name {
+        "AUTH" => {
+            if argument_count < 2 || argument_count > 3 { return wrong_arity("auth") }
+            let password = std.text.from_utf8_lossy(if argument_count == 3 { arguments[2] } else { arguments[1] })
+            let configured = store.config.get_cloned("requirepass") ?? ""
+            if configured.is_empty() {
+                return error_outcome("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
+            }
+            if password == configured {
+                session.authenticated = true
+                ok_outcome()
+            } else {
+                error_outcome("WRONGPASS invalid username-password pair or user is disabled.")
+            }
+        },
+        "ROLE" => {
+            if argument_count != 1 { return wrong_arity("role") }
+            CommandOutcome.keep_open(.Array([.BulkString("master"), .Integer(0), .Array([])]))
+        },
+        "LASTSAVE" => {
+            if argument_count != 1 { return wrong_arity("lastsave") }
+            integer_outcome(store.last_save_sec)
+        },
+        "SAVE" => {
+            store.last_save_sec = current_time_ms() / 1000
+            store.dirty_changes = 0
+            ok_outcome()
+        },
+        "BGSAVE" => {
+            store.last_save_sec = current_time_ms() / 1000
+            store.dirty_changes = 0
+            CommandOutcome.keep_open(.SimpleString("Background saving started"))
+        },
+        "BGREWRITEAOF" => {
+            CommandOutcome.keep_open(.SimpleString("Background append only file rewriting started"))
+        },
+        "SLOWLOG" => {
+            if argument_count < 2 { return wrong_arity("slowlog") }
+            match upper_ascii(arguments[1]) {
+                "GET" => CommandOutcome.keep_open(.Array([])),
+                "LEN" => integer_outcome(0),
+                "RESET" => ok_outcome(),
+                "HELP" => CommandOutcome.keep_open(.Array([.BulkString("SLOWLOG GET|LEN|RESET")])),
+                other => error_outcome("ERR unknown subcommand '$other'"),
+            }
+        },
+        "LATENCY" => {
+            if argument_count < 2 { return wrong_arity("latency") }
+            match upper_ascii(arguments[1]) {
+                "LATEST" | "HISTORY" => CommandOutcome.keep_open(.Array([])),
+                "RESET" => integer_outcome(0),
+                "DOCTOR" => CommandOutcome.keep_open(.BulkString("Dave, I have observed latency spikes in this Redis instance.")),
+                "GRAPH" => CommandOutcome.keep_open(.BulkString("")),
+                "HELP" => CommandOutcome.keep_open(.Array([.BulkString("LATENCY LATEST|HISTORY|RESET|DOCTOR")])),
+                other => error_outcome("ERR unknown subcommand '$other'"),
+            }
+        },
+        "LOLWUT" => CommandOutcome.keep_open(.BulkString("Bleeds ver. 0.1.0\n")),
+        "RESET" => {
+            if argument_count != 1 { return wrong_arity("reset") }
+            let preserved_id = session.client_id
+            pubsub_unregister_client(mut store, preserved_id)
+            session = ClientSession.new()
+            session.client_id = preserved_id
+            CommandOutcome.keep_open(.SimpleString("RESET"))
+        },
+        "MONITOR" => ok_outcome(),
+        "REPLICAOF" | "SLAVEOF" => {
+            if argument_count != 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            ok_outcome()
+        },
+        "SHUTDOWN" => CommandOutcome.close_after(.SimpleString("OK")),
+        _ => error_outcome("ERR unknown command"),
+    }
+}

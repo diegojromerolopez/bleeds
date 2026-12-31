@@ -20,12 +20,59 @@ pub fn Database.new() -> Database {
     Database { entries: Map.new(), key_revisions: Map.new(), flush_epoch: 0 }
 }
 
-/// Multi-database Redis store holding `DATABASE_COUNT` isolated databases plus runtime config and stats.
+/// Active Pub/Sub subscriptions tracked per connected client descriptor.
+pub struct PubSubClient {
+    pub channels: Map<Vec<u8>, bool>
+    pub patterns: Map<Vec<u8>, bool>
+    pub shard_channels: Map<Vec<u8>, bool>
+}
+
+pub fn PubSubClient.new() -> PubSubClient {
+    PubSubClient {
+        channels: Map.new(),
+        patterns: Map.new(),
+        shard_channels: Map.new(),
+    }
+}
+
+/// Outbound Pub/Sub push message queued for delivery to `client_id`.
+pub struct PendingDelivery {
+    pub client_id: i32
+    pub reply: Reply
+}
+
+/// Pending `CLIENT UNBLOCK <id> [TIMEOUT|ERROR]` instruction queued for the server event loop.
+@derive(Copy, Eq)
+pub struct PendingUnblock {
+    pub client_id: i32
+    pub with_error: bool
+}
+
+/// Stored Redis Function library loaded via `FUNCTION LOAD`.
+pub struct FunctionLibrary {
+    pub name: str
+    pub engine: str
+    pub code: Vec<u8>
+    pub function_names: Vec<str>
+}
+
+/// Multi-database Redis store holding `DATABASE_COUNT` isolated databases plus runtime config, Pub/Sub, scripts, and stats.
 pub struct Store {
     pub databases: Vec<Database>
     pub config: Map<str, str>
+    pub pubsub_clients: Map<i32, PubSubClient>
+    pub pending_deliveries: Vec<PendingDelivery>
+    pub pending_unblocks: Vec<PendingUnblock>
+    pub blocked_client_ids: Map<i32, bool>
+    pub command_calls: Map<str, u64>
+    pub scripts: Map<str, Vec<u8>>
+    pub libraries: Map<str, FunctionLibrary>
+    pub connected_clients: u64
     pub expired_keys: u64
     pub expired_keys_active: u64
+    pub lazyfreed_objects: u64
+    pub dirty_changes: u64
+    pub last_save_sec: i64
     pub rng_state: u64
 }
 
@@ -39,11 +86,42 @@ pub fn Store.new() -> Store {
     config.insert("databases", "16")
     config.insert("appendonly", "no")
     config.insert("save", "")
+    config.insert("requirepass", "")
+    config.insert("hash-max-listpack-entries", "512")
+    config.insert("hash-max-listpack-value", "64")
+    config.insert("hash-max-ziplist-entries", "512")
+    config.insert("hash-max-ziplist-value", "64")
+    config.insert("set-max-intset-entries", "512")
+    config.insert("set-max-listpack-entries", "128")
+    config.insert("set-max-listpack-value", "64")
+    config.insert("zset-max-listpack-entries", "128")
+    config.insert("zset-max-listpack-value", "64")
+    config.insert("zset-max-ziplist-entries", "128")
+    config.insert("zset-max-ziplist-value", "64")
+    config.insert("list-max-listpack-size", "-2")
+    config.insert("list-compress-depth", "0")
+    config.insert("slowlog-log-slower-than", "10000")
+    config.insert("slowlog-max-len", "128")
+    config.insert("proto-max-bulk-len", "536870912")
+    config.insert("hll-sparse-max-bytes", "3000")
+    config.insert("stream-node-max-entries", "100")
+    config.insert("notify-keyspace-events", "")
     Store {
         databases: move databases,
         config: move config,
+        pubsub_clients: Map.new(),
+        pending_deliveries: [],
+        pending_unblocks: [],
+        blocked_client_ids: Map.new(),
+        command_calls: Map.new(),
+        scripts: Map.new(),
+        libraries: Map.new(),
+        connected_clients: 0,
         expired_keys: 0,
         expired_keys_active: 0,
+        lazyfreed_objects: 0,
+        dirty_changes: 0,
+        last_save_sec: 0,
         rng_state: 0x9E37_79B9_7F4A_7C15,
     }
 }
@@ -63,13 +141,14 @@ pub fn next_random_index(mut store: Store, bound: u64) -> u64
     mixed % bound
 }
 
-/// Increments the WATCH revision counter for `key` in `database`.
+/// Increments the WATCH revision counter for `key` in `database` and records a dirty mutation.
 pub fn touch_revision(mut store: Store, database: DbIndex, key: [u8]) {
     if store.databases[database].key_revisions.index_of_slice_opt(key) is .Some(index) {
         store.databases[database].key_revisions.with_value_mut(index) { mut revision => revision += 1 }
     } else {
         store.databases[database].key_revisions.insert(key.to_vec(), 1)
     }
+    store.dirty_changes += 1
 }
 
 /// Returns the current `(revision, flush_epoch)` snapshot for `key` in `database`.
@@ -104,6 +183,7 @@ pub fn ensure_live(mut store: Store, database: DbIndex, key: [u8]) -> bool needs
         let _ = store.databases[database].entries.remove(key.to_vec())
         touch_revision(mut store, database, key)
         store.expired_keys += 1
+        notify_keyspace_event(mut store, database, 'x', "expired", key)
         false
     } else {
         true
@@ -118,18 +198,30 @@ pub fn purge_expired(mut store: Store, database: DbIndex) needs { std.sys.Clock 
     store.expired_keys += before - store.databases[database].entries.len()
 }
 
-/// Active background expiration cycle across all databases (updates `expired_keys_active`).
+/// Active background expiration cycle across all databases (updates `expired_keys_active` and WATCH revisions).
 pub fn active_expire_cycle(mut store: Store) needs { std.sys.Clock } {
     let now_ms = current_time_ms()
     for database_index in 0..DATABASE_COUNT {
-        let before = store.databases[database_index].entries.len()
-        if before == 0 {
+        if store.databases[database_index].entries.len() == 0 {
             continue
         }
-        store.databases[database_index].entries.retain { _key, entry => !is_expired_at(entry.expire_at_ms, now_ms) }
-        let removed = before - store.databases[database_index].entries.len()
-        store.expired_keys += removed
-        store.expired_keys_active += removed
+        let expired: Vec<Vec<u8>> = []
+        let keys = store.databases[database_index].entries.keys_view()
+        let vals = store.databases[database_index].entries.values_view()
+        for idx in 0..keys.len() {
+            if is_expired_at(vals[idx].expire_at_ms, now_ms) {
+                expired.push(keys[idx].clone())
+            }
+        }
+        for key in expired {
+            let _ = store.databases[database_index].entries.remove(key.clone())
+            if DbIndex.check(database_index) is .Some(db_idx) {
+                touch_revision(mut store, db_idx, key)
+                notify_keyspace_event(mut store, db_idx, 'x', "expired", key)
+            }
+            store.expired_keys += 1
+            store.expired_keys_active += 1
+        }
     }
 }
 
@@ -187,6 +279,10 @@ pub fn set_string(
     let entry = Entry { value: .String(move value), expire_at_ms: resolved_expire }
     store.databases[database].entries.insert(key.to_vec(), move entry)
     touch_revision(mut store, database, key)
+    if !exists {
+        notify_keyspace_event(mut store, database, 'n', "new", key)
+    }
+    notify_keyspace_event(mut store, database, '$', "set", key)
     SetOutcome { applied: true, previous_value: move previous }
 }
 
@@ -353,17 +449,17 @@ pub fn set_bit(
         []
     }
     let needed = byte_index + 1
-    if needed > bytes.len() {
+    let grew = needed > bytes.len()
+    if grew {
         bytes.resize_u8(needed, 0)
     }
     let shift: u8 = (7 - (bit_offset % 8)).to_u8()
     let mask: u8 = 1u8 << shift
-    let previous_bit: i64 = if (bytes[byte_index] & mask) != 0 { 1 } else { 0 }
-    if bit_value == 1 {
-        bytes[byte_index] = bytes[byte_index] | mask
-    } else {
-        bytes[byte_index] = bytes[byte_index] & (~mask)
-    }
+    let old_byte = bytes[byte_index]
+    let previous_bit: i64 = if (old_byte & mask) != 0 { 1 } else { 0 }
+    let new_byte: u8 = if bit_value == 1 { old_byte | mask } else { old_byte & (~mask) }
+    bytes[byte_index] = new_byte
+    let changed = !live || grew || old_byte != new_byte
     let expire_at: Option<i64> = if live {
         match store.databases[database].entries.index_of_slice_opt(key) {
             .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
@@ -376,7 +472,9 @@ pub fn set_bit(
         key.to_vec(),
         Entry { value: .String(move bytes), expire_at_ms: expire_at },
     )
-    touch_revision(mut store, database, key)
+    if changed {
+        touch_revision(mut store, database, key)
+    }
     previous_bit
 }
 
@@ -451,7 +549,7 @@ pub fn increment_by_float(
     }
     let updated = current + delta
     if updated.is_nan() || updated.is_infinite() {
-        fail Error.NotFloat
+        fail Error.FloatOverflow
     }
     let formatted = format_redis_f64(updated)
     let expire_at: Option<i64> = if live {
@@ -477,6 +575,7 @@ pub fn delete_keys(mut store: Store, database: DbIndex, keys: [Vec<u8>]) -> i64 
         if ensure_live(mut store, database, key) {
             if store.databases[database].entries.remove(key) is .Some(_) {
                 touch_revision(mut store, database, key)
+                notify_keyspace_event(mut store, database, 'g', "del", key)
                 removed += 1
             }
         }
@@ -630,19 +729,29 @@ pub fn database_size(mut store: Store, database: DbIndex) -> i64 needs { std.sys
     store.databases[database].entries.len().to_i64()
 }
 
-/// Clears all entries in `database`.
-pub fn flush_database(mut store: Store, database: DbIndex) {
+/// Clears all entries in `database`, touching WATCH revisions only for existing live keys.
+pub fn flush_database(mut store: Store, database: DbIndex) needs { std.sys.Clock } {
+    let now_ms = current_time_ms()
+    let live_keys: Vec<Vec<u8>> = []
+    let keys = store.databases[database].entries.keys_view()
+    let vals = store.databases[database].entries.values_view()
+    for idx in 0..keys.len() {
+        if !is_expired_at(vals[idx].expire_at_ms, now_ms) {
+            live_keys.push(keys[idx].clone())
+        }
+    }
     store.databases[database].entries.clear()
-    store.databases[database].key_revisions.clear()
-    store.databases[database].flush_epoch += 1
+    for key in live_keys {
+        touch_revision(mut store, database, key)
+    }
 }
 
-/// Clears all entries across every logical database.
-pub fn flush_all(mut store: Store) {
+/// Clears all entries across every logical database, touching WATCH revisions only for existing live keys.
+pub fn flush_all(mut store: Store) needs { std.sys.Clock } {
     for database_index in 0..DATABASE_COUNT {
-        store.databases[database_index].entries.clear()
-        store.databases[database_index].key_revisions.clear()
-        store.databases[database_index].flush_epoch += 1
+        if DbIndex.check(database_index) is .Some(db_idx) {
+            flush_database(mut store, db_idx)
+        }
     }
 }
 

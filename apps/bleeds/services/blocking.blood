@@ -1,0 +1,383 @@
+/// Blocking list & sorted-set command handlers and non-blocking `LMPOP`.
+namespace bleeds
+
+/// Returns `true` if `bytes` has valid numeric or C hex float syntax (for overflow diagnostics).
+priv fn looks_like_float(bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return false }
+    if bytes.len() >= 3 && bytes[0] == '0' && (bytes[1] == 'x' || bytes[1] == 'X') {
+        for idx in 2..bytes.len() {
+            let b = bytes[idx]
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !is_hex && b != '.' && b != 'p' && b != 'P' && b != '+' && b != '-' {
+                return false
+            }
+        }
+        return true
+    }
+    let has_digit = false
+    for byte in bytes {
+        if byte >= '0' && byte <= '9' {
+            has_digit = true
+        } else if byte == '.' || byte == '+' || byte == '-' || byte == 'e' || byte == 'E' {
+            continue
+        } else {
+            return false
+        }
+    }
+    has_digit
+}
+
+/// Parses a Redis blocking timeout in seconds (float >= 0). `0` means infinite (`Option.None`).
+priv fn parse_blocking_timeout_ms(bytes: [u8]) -> Option<i64> needs { std.sys.Clock } fails { Error } {
+    let seconds = parse_redis_f64(bytes, true) catch {
+        Error.NotFloat => {
+            if looks_like_float(bytes) {
+                fail Error.IntegerOverflow
+            }
+            fail Error.NotFloat
+        },
+        error => fail error,
+    }
+    if seconds.is_infinite() {
+        fail Error.IntegerOverflow
+    }
+    if seconds < 0.0 {
+        fail Error.OutOfRange
+    }
+    if seconds == 0.0 {
+        return .None
+    }
+    // Reject huge timeouts that would overflow 64-bit millisecond deadlines.
+    if seconds > 9_000_000_000_000.0 {
+        fail Error.IntegerOverflow
+    }
+    let delta_ms = std.f64.ceil(seconds * 1000.0).to_i64()
+    let now_ms = current_time_ms()
+    let deadline = std.i64.checked_add(now_ms, delta_ms) catch {
+        std.Overflow => fail Error.IntegerOverflow,
+    }
+    .Some(deadline)
+}
+
+priv fn blocking_timeout_error(error: Error) -> CommandOutcome {
+    match error {
+        Error.NotFloat => error_outcome("ERR timeout is not a float or out of range"),
+        Error.OutOfRange => error_outcome("ERR timeout is negative"),
+        Error.IntegerOverflow => error_outcome("ERR timeout is out of range"),
+        other => error_outcome("$other"),
+    }
+}
+
+/// Returns the timeout reply for a blocked operation (`NullBulk` for `BLMOVE`/`BRPOPLPUSH`, `NullArray` otherwise).
+pub fn blocked_timeout_reply(request: BlockedRequest) -> Reply {
+    match request.op {
+        .ListMove { .. } => .NullBulk,
+        _ => .NullArray,
+    }
+}
+
+/// Attempts to immediately fulfill a blocked request against `store`.
+/// Returns `Some(reply)` if satisfied, or `None` if all target keys are still empty.
+pub fn try_fulfill_blocked(
+    mut store: Store,
+    request: BlockedRequest,
+    protocol_version: u8,
+) -> Option<Reply> needs { std.sys.Clock } fails { Error } {
+    let db = request.database
+    match request.op {
+        .ListPop { keys, side } => {
+            for key in keys {
+                match list_pop(mut store, db, key, side, 1)? {
+                    .Some(popped) => {
+                        if popped.len() > 0 {
+                            return .Some(.Array([.BulkBytes(key.clone()), .BulkBytes(popped[0].clone())]))
+                        }
+                    },
+                    .None => continue,
+                }
+            }
+            .None
+        },
+        .ListMove { source, destination, source_side, dest_side } => {
+            match list_move(mut store, db, source, destination, source_side, dest_side)? {
+                .Some(element) => .Some(.BulkBytes(move element)),
+                .None => .None,
+            }
+        },
+        .ListMPop { keys, side, count } => {
+            for key in keys {
+                match list_pop(mut store, db, key, side, count)? {
+                    .Some(popped) => {
+                        if popped.len() > 0 {
+                            return .Some(.Array([.BulkBytes(key.clone()), bytes_array_reply(popped)]))
+                        }
+                    },
+                    .None => continue,
+                }
+            }
+            .None
+        },
+        .ZSetPop { keys, pop_max } => {
+            for key in keys {
+                let entries = zset_sorted_entries(mut store, db, key)?
+                if entries.len() == 0 { continue }
+                let picked = if pop_max { entries[entries.len() - 1] } else { entries[0] }
+                let member = picked.member.clone()
+                let score_bytes = format_redis_f64(picked.score)
+                let _ = zset_rem(mut store, db, key, [member.clone()])?
+                return .Some(.Array([
+                    .BulkBytes(key.clone()),
+                    .BulkBytes(move member),
+                    .BulkBytes(move score_bytes),
+                ]))
+            }
+            .None
+        },
+        .ZSetMPop { keys, pop_max, count } => {
+            for key in keys {
+                let entries = zset_sorted_entries(mut store, db, key)?
+                if entries.len() == 0 { continue }
+                if pop_max { entries.reverse() }
+                let take_count = std.num.min(count, entries.len())
+                let popped: Vec<ScoredMember> = [
+                    ScoredMember { member: entries[i].member.clone(), score: entries[i].score }
+                    for i in 0..take_count
+                ]
+                let to_remove: Vec<Vec<u8>> = [item.member.clone() for item in popped]
+                let _ = zset_rem(mut store, db, key, to_remove)?
+                let _ = protocol_version
+                let pair_replies: Vec<Reply> = [
+                    Reply.Array([.BulkBytes(item.member.clone()), .Double(item.score)])
+                    for item in popped
+                ]
+                return .Some(.Array([.BulkBytes(key.clone()), .Array(move pair_replies)]))
+            }
+            .None
+        },
+        .StreamRead { keys, ids, count } => {
+            let results = stream_read_multi(mut store, db, keys, ids, count)?
+            if results.len() > 0 {
+                .Some(format_xread_reply(results, protocol_version))
+            } else {
+                .None
+            }
+        },
+        .StreamReadGroup { group, consumer, keys, count, no_ack } => {
+            let results = stream_read_group_new(mut store, db, group, consumer, keys, count, no_ack)?
+            if results.len() > 0 {
+                .Some(format_xread_reply(results, protocol_version))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Handles `LMPOP numkeys key [key ...] LEFT|RIGHT [COUNT count]`.
+pub fn handle_lmpop(
+    mut store: Store,
+    database: DbIndex,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    if argument_count < 4 { return wrong_arity("lmpop") }
+    let raw_numkeys = parse_redis_i64(arguments[1]) catch {
+        Error.NotInteger => return error_outcome("ERR numkeys should be greater than 0"),
+        error => fail error,
+    }
+    if raw_numkeys <= 0 {
+        return error_outcome("ERR numkeys should be greater than 0")
+    }
+    let numkeys = raw_numkeys.to_u64()
+    if 2 + numkeys >= argument_count { fail Error.SyntaxError }
+    let side = match upper_ascii(arguments[2 + numkeys]) {
+        "LEFT" => ListSide.Left,
+        "RIGHT" => ListSide.Right,
+        _ => fail Error.SyntaxError,
+    }
+    let count: u64 = 1
+    let opt_idx = 3 + numkeys
+    if opt_idx < argument_count {
+        if opt_idx + 2 != argument_count || upper_ascii(arguments[opt_idx]) != "COUNT" {
+            fail Error.SyntaxError
+        }
+        let raw_count = parse_redis_i64(arguments[opt_idx + 1]) catch {
+            Error.NotInteger => return error_outcome("ERR count should be greater than 0"),
+            error => fail error,
+        }
+        if raw_count <= 0 {
+            return error_outcome("ERR count should be greater than 0")
+        }
+        count = raw_count.to_u64()
+    }
+    let keys: Vec<Vec<u8>> = [arguments[2 + i].clone() for i in 0..numkeys]
+    let request = BlockedRequest {
+        database: database,
+        deadline_ms: .None,
+        op: .ListMPop { keys: move keys, side: side, count: count },
+    }
+    match try_fulfill_blocked(mut store, request, 2)? {
+        .Some(reply) => {
+            record_mutation(database, arguments)
+            CommandOutcome.keep_open(move reply)
+        },
+        .None => CommandOutcome.keep_open(.NullArray),
+    }
+}
+
+/// Dispatches `BLPOP`, `BRPOP`, `BRPOPLPUSH`, `BLMOVE`, `BLMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`.
+pub fn handle_blocking(
+    mut store: Store,
+    session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let database = session.selected_database
+    let argument_count = arguments.len()
+    let request: BlockedRequest = match name {
+        "BLPOP" | "BRPOP" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let deadline = parse_blocking_timeout_ms(arguments[argument_count - 1]) catch {
+                error => return blocking_timeout_error(error),
+            }
+            let side = if name == "BLPOP" { ListSide.Left } else { ListSide.Right }
+            let keys: Vec<Vec<u8>> = [arguments[i].clone() for i in 1..(argument_count - 1)]
+            BlockedRequest { database: database, deadline_ms: deadline, op: .ListPop { keys: move keys, side: side } }
+        },
+        "BRPOPLPUSH" => {
+            if argument_count != 4 { return wrong_arity("brpoplpush") }
+            let deadline = parse_blocking_timeout_ms(arguments[3]) catch {
+                error => return blocking_timeout_error(error),
+            }
+            BlockedRequest {
+                database: database,
+                deadline_ms: deadline,
+                op: .ListMove {
+                    source: arguments[1].clone(),
+                    destination: arguments[2].clone(),
+                    source_side: .Right,
+                    dest_side: .Left,
+                },
+            }
+        },
+        "BLMOVE" => {
+            if argument_count != 6 { return wrong_arity("blmove") }
+            let source_side = match upper_ascii(arguments[3]) {
+                "LEFT" => ListSide.Left,
+                "RIGHT" => ListSide.Right,
+                _ => fail Error.SyntaxError,
+            }
+            let dest_side = match upper_ascii(arguments[4]) {
+                "LEFT" => ListSide.Left,
+                "RIGHT" => ListSide.Right,
+                _ => fail Error.SyntaxError,
+            }
+            let deadline = parse_blocking_timeout_ms(arguments[5]) catch {
+                error => return blocking_timeout_error(error),
+            }
+            BlockedRequest {
+                database: database,
+                deadline_ms: deadline,
+                op: .ListMove {
+                    source: arguments[1].clone(),
+                    destination: arguments[2].clone(),
+                    source_side: source_side,
+                    dest_side: dest_side,
+                },
+            }
+        },
+        "BLMPOP" => {
+            if argument_count < 5 { return wrong_arity("blmpop") }
+            let deadline = parse_blocking_timeout_ms(arguments[1]) catch {
+                error => return blocking_timeout_error(error),
+            }
+            let raw_numkeys = parse_redis_i64(arguments[2]) catch {
+                Error.NotInteger => return error_outcome("ERR numkeys should be greater than 0"),
+                error => fail error,
+            }
+            if raw_numkeys <= 0 { return error_outcome("ERR numkeys should be greater than 0") }
+            let numkeys = raw_numkeys.to_u64()
+            if 3 + numkeys >= argument_count { fail Error.SyntaxError }
+            let side = match upper_ascii(arguments[3 + numkeys]) {
+                "LEFT" => ListSide.Left,
+                "RIGHT" => ListSide.Right,
+                _ => fail Error.SyntaxError,
+            }
+            let count: u64 = 1
+            let opt_idx = 4 + numkeys
+            if opt_idx < argument_count {
+                if opt_idx + 2 != argument_count || upper_ascii(arguments[opt_idx]) != "COUNT" {
+                    fail Error.SyntaxError
+                }
+                let raw_count = parse_redis_i64(arguments[opt_idx + 1]) catch {
+                    Error.NotInteger => return error_outcome("ERR count should be greater than 0"),
+                    error => fail error,
+                }
+                if raw_count <= 0 { return error_outcome("ERR count should be greater than 0") }
+                count = raw_count.to_u64()
+            }
+            let keys: Vec<Vec<u8>> = [arguments[3 + i].clone() for i in 0..numkeys]
+            BlockedRequest { database: database, deadline_ms: deadline, op: .ListMPop { keys: move keys, side: side, count: count } }
+        },
+        "BZPOPMIN" | "BZPOPMAX" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let deadline = parse_blocking_timeout_ms(arguments[argument_count - 1]) catch {
+                error => return blocking_timeout_error(error),
+            }
+            let keys: Vec<Vec<u8>> = [arguments[i].clone() for i in 1..(argument_count - 1)]
+            BlockedRequest {
+                database: database,
+                deadline_ms: deadline,
+                op: .ZSetPop { keys: move keys, pop_max: name == "BZPOPMAX" },
+            }
+        },
+        "BZMPOP" => {
+            if argument_count < 5 { return wrong_arity("bzmpop") }
+            let deadline = parse_blocking_timeout_ms(arguments[1]) catch {
+                error => return blocking_timeout_error(error),
+            }
+            let raw_numkeys = parse_redis_i64(arguments[2]) catch {
+                Error.NotInteger => return error_outcome("ERR numkeys should be greater than 0"),
+                error => fail error,
+            }
+            if raw_numkeys <= 0 { return error_outcome("ERR numkeys should be greater than 0") }
+            let numkeys = raw_numkeys.to_u64()
+            if 3 + numkeys >= argument_count { fail Error.SyntaxError }
+            let direction = upper_ascii(arguments[3 + numkeys])
+            if direction != "MIN" && direction != "MAX" { fail Error.SyntaxError }
+            let count: u64 = 1
+            let opt_idx = 4 + numkeys
+            if opt_idx < argument_count {
+                if opt_idx + 2 != argument_count || upper_ascii(arguments[opt_idx]) != "COUNT" {
+                    fail Error.SyntaxError
+                }
+                let raw_count = parse_redis_i64(arguments[opt_idx + 1]) catch {
+                    Error.NotInteger => return error_outcome("ERR count should be greater than 0"),
+                    error => fail error,
+                }
+                if raw_count <= 0 { return error_outcome("ERR count should be greater than 0") }
+                count = raw_count.to_u64()
+            }
+            let keys: Vec<Vec<u8>> = [arguments[3 + i].clone() for i in 0..numkeys]
+            BlockedRequest {
+                database: database,
+                deadline_ms: deadline,
+                op: .ZSetMPop { keys: move keys, pop_max: direction == "MAX", count: count },
+            }
+        },
+        _ => return error_outcome("ERR unknown command"),
+    }
+    match try_fulfill_blocked(mut store, request, session.protocol_version)? {
+        .Some(reply) => {
+            record_mutation(database, arguments)
+            CommandOutcome.keep_open(move reply)
+        },
+        .None => {
+            if session.executing_multi {
+                CommandOutcome.keep_open(blocked_timeout_reply(request))
+            } else {
+                CommandOutcome.block(move request)
+            }
+        },
+    }
+}

@@ -42,8 +42,25 @@ tclsh tests/test_helper.tcl \
   --ignore-encoding \
   --ignore-digest \
   --tags "-slow -needs:repl -needs:debug -needs:config-maxmemory -resp3" \
+  --single unit/printver \
   --single unit/quit \
   --single unit/protocol \
+  --single unit/keyspace \
   --single unit/expire \
+  --single unit/dump \
+  --single unit/scan \
+  --single unit/sort \
+  --single unit/bitops \
+  --single unit/bitfield \
+  --single unit/geo \
+  --single unit/hyperloglog \
+  --single unit/pubsub \
+  --single unit/lazyfree \
+  --single unit/type/string \
+  --single unit/type/incr \
+  --single unit/type/list \
+  --single unit/type/list-2 \
+  --single unit/type/list-3 \
   --single unit/type/set \
-  --single unit/type/string
+  --single unit/type/hash \
+  --single unit/type/zset

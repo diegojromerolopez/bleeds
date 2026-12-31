@@ -1,0 +1,503 @@
+/// HyperLogLog probabilistic cardinality repository (`PFADD`, `PFCOUNT`, `PFMERGE`, `PFDEBUG`, `PFSELFTEST`).
+/// Supports both Redis-compatible sparse (`encoding = 1`) and dense (`encoding = 0`) `"HYLL"` strings.
+namespace bleeds
+
+/// Number of HyperLogLog precision bits (`2^14 = 16384` registers).
+priv const HLL_P: u64 = 14
+priv const HLL_REGISTERS: u64 = 16_384
+priv const HLL_HEADER_SIZE: u64 = 16
+priv const HLL_DENSE_SIZE: u64 = 12_304 // 16 + (16384 * 6) / 8
+priv const HLL_DENSE_ENCODING: u8 = 0
+priv const HLL_SPARSE_ENCODING: u8 = 1
+priv const HLL_ALPHA_INF: f64 = 0.721347520444481703680
+
+/// Returns the configured `hll-sparse-max-bytes` threshold (default `3000`).
+priv fn hll_sparse_max_bytes(store: Store) -> u64 {
+    let raw = store.config.get_cloned("hll-sparse-max-bytes") ?? "3000"
+    let parsed = std.num.parse_i64_bytes(std.bytes.of_str(raw)) catch {
+        std.Malformed => 3000,
+        std.Overflow => 3000,
+    }
+    if parsed <= 0 { 0 } else { parsed.to_u64() }
+}
+
+/// Validates HLL header (`"HYLL"`, encoding `0` or `1`, reserved bytes `0`, dense exact length).
+pub fn hll_validate_header(bytes: [u8]) -> u8 fails { Error } {
+    if bytes.len() < HLL_HEADER_SIZE {
+        fail Error.NotValidHll
+    }
+    if bytes[0] != 'H' || bytes[1] != 'Y' || bytes[2] != 'L' || bytes[3] != 'L' {
+        fail Error.NotValidHll
+    }
+    if bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 {
+        fail Error.NotValidHll
+    }
+    let encoding = bytes[4]
+    if encoding == HLL_DENSE_ENCODING {
+        if bytes.len() != HLL_DENSE_SIZE {
+            fail Error.NotValidHll
+        }
+        HLL_DENSE_ENCODING
+    } else if encoding == HLL_SPARSE_ENCODING {
+        if bytes.len() <= HLL_HEADER_SIZE {
+            fail Error.InvalidHllObj
+        }
+        HLL_SPARSE_ENCODING
+    } else {
+        fail Error.NotValidHll
+    }
+}
+
+/// Reads 6-bit register `reg` (`0..16384`) from dense HLL buffer `bytes`.
+priv fn hll_dense_get_register(bytes: [u8], reg: u64) -> u8
+    requires reg < HLL_REGISTERS && bytes.len() == HLL_DENSE_SIZE
+{
+    let byte_off = HLL_HEADER_SIZE + (reg * 6) / 8
+    let bit_off = ((reg * 6) % 8).to_u8()
+    let b0 = bytes[byte_off].to_u16()
+    let b1 = if byte_off + 1 < bytes.len() { bytes[byte_off + 1].to_u16() } else { 0u16 }
+    let combined = b0 | (b1 << 8)
+    ((combined >> bit_off.to_u16()) & 63).to_u8()
+}
+
+/// Writes 6-bit `value` (`0..63`) into register `reg` of dense HLL buffer `bytes`.
+priv fn hll_dense_set_register(mut bytes: Vec<u8>, reg: u64, value: u8)
+    requires reg < HLL_REGISTERS && bytes.len() == HLL_DENSE_SIZE
+{
+    let byte_off = HLL_HEADER_SIZE + (reg * 6) / 8
+    let bit_off = ((reg * 6) % 8).to_u16()
+    let mask0: u16 = ~(63u16 << bit_off)
+    let val16 = (value & 63).to_u16()
+    let b0 = (bytes[byte_off].to_u16() & (mask0 & 255)) | ((val16 << bit_off) & 255)
+    bytes[byte_off] = b0.to_u8()
+    if bit_off > 2 && byte_off + 1 < bytes.len() {
+        let mask1: u16 = ~(63u16 >> (8 - bit_off))
+        let b1 = (bytes[byte_off + 1].to_u16() & (mask1 & 255)) | (val16 >> (8 - bit_off))
+        bytes[byte_off + 1] = b1.to_u8()
+    }
+}
+
+/// Decodes either a dense or sparse HLL buffer into `16384` unpacked registers.
+pub fn hll_decode_registers(bytes: [u8]) -> Vec<u8> fails { Error } {
+    let encoding = hll_validate_header(bytes)?
+    let regs: Vec<u8> = Vec.filled(HLL_REGISTERS, 0)
+    if encoding == HLL_DENSE_ENCODING {
+        for reg in 0..HLL_REGISTERS {
+            regs[reg] = hll_dense_get_register(bytes, reg)
+        }
+        return regs
+    }
+    let pos: u64 = HLL_HEADER_SIZE
+    let reg_idx: u64 = 0
+    while pos < bytes.len() {
+        let opcode = bytes[pos]
+        if (opcode & 0xC0) == 0x00 {
+            // ZERO: 1..64 zeros
+            let run = (opcode & 0x3F).to_u64() + 1
+            if reg_idx + run > HLL_REGISTERS {
+                fail Error.InvalidHllObj
+            }
+            reg_idx += run
+            pos += 1
+        } else if (opcode & 0xC0) == 0x40 {
+            // XZERO: 2-byte run of 1..16384 zeros
+            if pos + 1 >= bytes.len() {
+                fail Error.InvalidHllObj
+            }
+            let hi = (opcode & 0x3F).to_u64()
+            let lo = bytes[pos + 1].to_u64()
+            let run = ((hi << 8) | lo) + 1
+            if reg_idx + run > HLL_REGISTERS {
+                fail Error.InvalidHllObj
+            }
+            reg_idx += run
+            pos += 2
+        } else {
+            // VAL: 1vvvvvrr -> value 1..32 repeated 1..4 times
+            let val = ((opcode >> 2) & 0x1F) + 1
+            let run = (opcode & 0x03).to_u64() + 1
+            if reg_idx + run > HLL_REGISTERS {
+                fail Error.InvalidHllObj
+            }
+            for step in 0..run {
+                regs[reg_idx + step] = val
+            }
+            reg_idx += run
+            pos += 1
+        }
+    }
+    if reg_idx != HLL_REGISTERS {
+        fail Error.InvalidHllObj
+    }
+    regs
+}
+
+/// Encodes `16384` unpacked registers into a dense HLL buffer (cache marked invalid).
+pub fn hll_encode_dense(regs: [u8]) -> Vec<u8>
+    requires regs.len() == HLL_REGISTERS
+{
+    let buf: Vec<u8> = Vec.filled(HLL_DENSE_SIZE, 0)
+    buf[0] = 'H'
+    buf[1] = 'Y'
+    buf[2] = 'L'
+    buf[3] = 'L'
+    buf[4] = HLL_DENSE_ENCODING
+    buf[15] = 128
+    for reg in 0..HLL_REGISTERS {
+        if regs[reg] > 0 {
+            hll_dense_set_register(mut buf, reg, regs[reg])
+        }
+    }
+    buf
+}
+
+/// Encodes `16384` unpacked registers into sparse HLL if within `max_sparse_bytes` and all values <= 32,
+/// otherwise promotes to dense encoding.
+priv fn hll_encode_auto(regs: [u8], max_sparse_bytes: u64, force_dense: bool) -> Vec<u8>
+    requires regs.len() == HLL_REGISTERS
+{
+    if force_dense || max_sparse_bytes == 0 {
+        return hll_encode_dense(regs)
+    }
+    let out: Vec<u8> = Vec.with_capacity(64)
+    out.push('H')
+    out.push('Y')
+    out.push('L')
+    out.push('L')
+    out.push(HLL_SPARSE_ENCODING)
+    for _ in 0..10 { out.push(0) }
+    out.push(128) // cache invalid
+    let idx: u64 = 0
+    while idx < HLL_REGISTERS {
+        let val = regs[idx]
+        if val > 32 {
+            return hll_encode_dense(regs)
+        }
+        if val == 0 {
+            let run: u64 = 1
+            while idx + run < HLL_REGISTERS && regs[idx + run] == 0 {
+                run += 1
+            }
+            let remaining = run
+            while remaining > 0 {
+                if remaining <= 64 {
+                    out.push((remaining - 1).to_u8())
+                    remaining = 0
+                } else {
+                    let chunk = std.num.min(remaining, 16_384)
+                    let encoded = chunk - 1
+                    out.push((0x40 | ((encoded >> 8) & 0x3F)).to_u8())
+                    out.push((encoded & 0xFF).to_u8())
+                    remaining -= chunk
+                }
+            }
+            idx += run
+        } else {
+            let run: u64 = 1
+            while idx + run < HLL_REGISTERS && regs[idx + run] == val && run < 4 {
+                run += 1
+            }
+            let opcode: u8 = 0x80 | ((val - 1) << 2) | (run - 1).to_u8()
+            out.push(opcode)
+            idx += run
+        }
+        if out.len() > max_sparse_bytes {
+            return hll_encode_dense(regs)
+        }
+    }
+    out
+}
+
+/// Reads cached cardinality if valid (MSB of byte 15 == 0).
+priv fn hll_read_cache(bytes: [u8]) -> Option<u64>
+    requires bytes.len() >= HLL_HEADER_SIZE
+{
+    if (bytes[15] & 128) != 0 {
+        return .None
+    }
+    let val: u64 = 0
+    for shift in 0..8 {
+        val = val | (bytes[8 + shift].to_u64() << (shift * 8))
+    }
+    .Some(val)
+}
+
+/// Writes cached cardinality to header bytes 8..16.
+priv fn hll_write_cache(mut bytes: Vec<u8>, cardinality: u64)
+    requires bytes.len() >= HLL_HEADER_SIZE
+{
+    for shift in 0..8 {
+        bytes[8 + shift] = ((cardinality >> (shift * 8)) & 255).to_u8()
+    }
+    bytes[15] = bytes[15] & 127
+}
+
+/// Redis MurmurHash64A (exact seed `0xadc83b19`, little-endian 64-bit blocks).
+@overflow(wrap)
+priv fn hll_murmur_hash64a(data: [u8]) -> u64 {
+    let seed: u64 = 0xadc8_3b19
+    let m: u64 = 0xc6a4_a793_5bd1_e995
+    let len = data.len()
+    let h: u64 = seed ^ (len * m)
+    let blocks = len / 8
+    for block_idx in 0..blocks {
+        let base = block_idx * 8
+        let k: u64 = data[base].to_u64()
+            | (data[base + 1].to_u64() << 8)
+            | (data[base + 2].to_u64() << 16)
+            | (data[base + 3].to_u64() << 24)
+            | (data[base + 4].to_u64() << 32)
+            | (data[base + 5].to_u64() << 40)
+            | (data[base + 6].to_u64() << 48)
+            | (data[base + 7].to_u64() << 56)
+        k = k * m
+        k = k ^ (k >> 47)
+        k = k * m
+        h = h ^ k
+        h = h * m
+    }
+    let tail = blocks * 8
+    let rem = len - tail
+    if rem >= 7 { h = h ^ (data[tail + 6].to_u64() << 48) }
+    if rem >= 6 { h = h ^ (data[tail + 5].to_u64() << 40) }
+    if rem >= 5 { h = h ^ (data[tail + 4].to_u64() << 32) }
+    if rem >= 4 { h = h ^ (data[tail + 3].to_u64() << 24) }
+    if rem >= 3 { h = h ^ (data[tail + 2].to_u64() << 16) }
+    if rem >= 2 { h = h ^ (data[tail + 1].to_u64() << 8) }
+    if rem >= 1 {
+        h = h ^ data[tail].to_u64()
+        h = h * m
+    }
+    h = h ^ (h >> 47)
+    h = h * m
+    h = h ^ (h >> 47)
+    h
+}
+
+/// Computes `(register_index, run_length_plus_one)` for `element`.
+@overflow(wrap)
+priv fn hll_pat_len(element: [u8]) -> (u64, u8) {
+    let hash = hll_murmur_hash64a(element)
+    let reg = hash & (HLL_REGISTERS - 1)
+    let bits = (hash >> HLL_P) | (1u64 << (64 - HLL_P))
+    let count: u8 = 1
+    let bit: u64 = 1
+    while (bits & bit) == 0 {
+        count += 1
+        bit = bit << 1
+    }
+    (reg, count)
+}
+
+/// Helper `sigma` for Redis's Ertl 2017 improved HyperLogLog cardinality estimator.
+priv fn hll_sigma(x: f64) -> f64 {
+    if x == 1.0 { return std.f64.INFINITY }
+    let z: f64 = x
+    let y: f64 = 1.0
+    let cur_x: f64 = x
+    loop {
+        cur_x = cur_x * cur_x
+        let z_prime = z
+        z = z + cur_x * y
+        y = y + y
+        if z_prime == z { break }
+    }
+    z
+}
+
+/// Helper `tau` for Redis's Ertl 2017 improved HyperLogLog cardinality estimator.
+priv fn hll_tau(x: f64) -> f64 {
+    if x == 0.0 || x == 1.0 { return 0.0 }
+    let z: f64 = 1.0 - x
+    let y: f64 = 1.0
+    let cur_x: f64 = x
+    loop {
+        cur_x = std.f64.pow(cur_x, 0.5)
+        let z_prime = z
+        y = y * 0.5
+        let diff = 1.0 - cur_x
+        z = z - diff * diff * y
+        if z_prime == z { break }
+    }
+    z / 3.0
+}
+
+/// Estimates cardinality from a 64-entry histogram of register values `reghisto[0..64]`.
+priv fn hll_estimate_from_histogram(reghisto: [u64]) -> u64
+    requires reghisto.len() >= 64
+{
+    let m: f64 = 16_384.0
+    let z = m * hll_tau((m - reghisto[51].to_f64()) / m)
+    let idx: u64 = 50
+    while idx >= 1 {
+        z = z + reghisto[idx].to_f64()
+        z = z * 0.5
+        idx -= 1
+    }
+    z = z + m * hll_sigma(reghisto[0].to_f64() / m)
+    let estimate = std.f64.round(HLL_ALPHA_INF * m * m / z)
+    if estimate < 0.0 { 0 } else { estimate.to_u64() }
+}
+
+/// Estimates cardinality from `16384` unpacked register values.
+priv fn hll_estimate_registers(regs: [u8]) -> u64
+    requires regs.len() == HLL_REGISTERS
+{
+    let histo: Vec<u64> = Vec.filled(64, 0)
+    for reg in 0..HLL_REGISTERS {
+        histo[regs[reg].to_u64()] += 1
+    }
+    hll_estimate_from_histogram(histo)
+}
+
+/// Executes `PFADD key [element ...]`, returning `1` if any register changed (or key created), else `0`.
+pub fn hll_add(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    elements: [Vec<u8>],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let live = ensure_live(mut store, database, key)
+    let max_sparse = hll_sparse_max_bytes(store)
+    let (regs, expire_at, created, was_dense): (Vec<u8>, Option<i64>, bool, bool) = if live {
+        let existing = get_string(mut store, database, key)? ?? []
+        let encoding = hll_validate_header(existing)?
+        let decoded = hll_decode_registers(existing)?
+        let exp: Option<i64> = match store.databases[database].entries.index_of_slice_opt(key) {
+            .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+            .None => .None,
+        }
+        (move decoded, exp, false, encoding == HLL_DENSE_ENCODING)
+    } else {
+        (Vec.filled(HLL_REGISTERS, 0), .None, true, false)
+    }
+    let updated = false
+    for element in elements {
+        let (reg, count) = hll_pat_len(element)
+        if count > regs[reg] {
+            regs[reg] = count
+            updated = true
+        }
+    }
+    if created || updated {
+        let encoded = hll_encode_auto(regs, max_sparse, was_dense)
+        if created && !updated {
+            hll_write_cache(mut encoded, 0)
+        }
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .String(move encoded), expire_at_ms: expire_at },
+        )
+        touch_revision(mut store, database, key)
+        1
+    } else {
+        0
+    }
+}
+
+/// Executes `PFCOUNT key [key ...]`.
+pub fn hll_count(
+    mut store: Store,
+    database: DbIndex,
+    keys: [Vec<u8>],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    if keys.len() == 1 {
+        let key = keys[0]
+        let .Some(bytes) = get_string(mut store, database, key)? else {
+            return 0
+        }
+        let _ = hll_validate_header(bytes)?
+        let regs = hll_decode_registers(bytes)?
+        if hll_read_cache(bytes) is .Some(cached) {
+            return cached.to_i64()
+        }
+        let count = hll_estimate_registers(regs)
+        hll_write_cache(mut bytes, count)
+        if store.databases[database].entries.index_of_slice_opt(key) is .Some(index) {
+            let exp = store.databases[database].entries.values_view()[index].expire_at_ms
+            store.databases[database].entries.insert(
+                key.clone(),
+                Entry { value: .String(move bytes), expire_at_ms: exp },
+            )
+        }
+        return count.to_i64()
+    }
+    let max_regs: Vec<u8> = Vec.filled(HLL_REGISTERS, 0)
+    for key in keys {
+        let .Some(bytes) = get_string(mut store, database, key)? else {
+            continue
+        }
+        let regs = hll_decode_registers(bytes)?
+        for reg in 0..HLL_REGISTERS {
+            if regs[reg] > max_regs[reg] {
+                max_regs[reg] = regs[reg]
+            }
+        }
+    }
+    hll_estimate_registers(max_regs).to_i64()
+}
+
+/// Executes `PFMERGE destkey [sourcekey ...]`.
+pub fn hll_merge(
+    mut store: Store,
+    database: DbIndex,
+    destination: [u8],
+    sources: [Vec<u8>],
+) needs { std.sys.Clock } fails { Error } {
+    let max_regs: Vec<u8> = Vec.filled(HLL_REGISTERS, 0)
+    let dest_live = ensure_live(mut store, database, destination)
+    let dest_exp: Option<i64> = .None
+    if dest_live {
+        let existing = get_string(mut store, database, destination)? ?? []
+        let regs = hll_decode_registers(existing)?
+        if store.databases[database].entries.index_of_slice_opt(destination) is .Some(index) {
+            dest_exp = store.databases[database].entries.values_view()[index].expire_at_ms
+        }
+        for reg in 0..HLL_REGISTERS {
+            max_regs[reg] = regs[reg]
+        }
+    }
+    for key in sources {
+        let .Some(bytes) = get_string(mut store, database, key)? else {
+            continue
+        }
+        let regs = hll_decode_registers(bytes)?
+        for reg in 0..HLL_REGISTERS {
+            if regs[reg] > max_regs[reg] {
+                max_regs[reg] = regs[reg]
+            }
+        }
+    }
+    let merged = hll_encode_dense(max_regs)
+    store.databases[database].entries.insert(
+        destination.to_vec(),
+        Entry { value: .String(move merged), expire_at_ms: dest_exp },
+    )
+    touch_revision(mut store, database, destination)
+}
+
+/// Converts a sparse HLL key to dense (`PFDEBUG TODENSE`), returning `1` if converted else `0`.
+pub fn hll_to_dense(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some(bytes) = get_string(mut store, database, key)? else {
+        fail Error.NoSuchKey
+    }
+    let encoding = hll_validate_header(bytes)?
+    if encoding == HLL_DENSE_ENCODING {
+        return 0
+    }
+    let regs = hll_decode_registers(bytes)?
+    let exp: Option<i64> = match store.databases[database].entries.index_of_slice_opt(key) {
+        .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+        .None => .None,
+    }
+    let dense = hll_encode_dense(regs)
+    store.databases[database].entries.insert(
+        key.to_vec(),
+        Entry { value: .String(move dense), expire_at_ms: exp },
+    )
+    1
+}

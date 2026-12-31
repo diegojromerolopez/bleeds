@@ -29,6 +29,9 @@ jobs:
       - name: Install Python redis-py client
         run: python3 -m pip install --break-system-packages "redis>=5.0,<8.0"
 
+      - name: Fetch Blood workspace packages
+        run: blood pkg fetch
+
       - name: Blood type-check
         run: make check
 

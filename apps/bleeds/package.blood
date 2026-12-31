@@ -2,4 +2,5 @@ Package {
     name: "bleeds"
     version: "0.1.0"
     entry: "bleeds.main"
+    deps: [Dep { name: "lua", source: .Blood }]
 }

@@ -47,14 +47,19 @@ test "decode_command rejects malformed protocol frames and keeps partial frames 
     assert decode_command(b"SET \"unterminated\r\n") is .ProtocolError(_)
 }
 
-test "encode_reply serializes every RESP2 reply variant" {
+test "encode_reply_for_version serializes RESP2 and RESP3 reply variants" {
     let output = std.bytes.Bytes.new()
-    encode_reply(mut output, .SimpleString("PONG"))
-    encode_reply(mut output, .Error("ERR boom"))
-    encode_reply(mut output, .Integer(-42))
-    encode_reply(mut output, .BulkString("hi"))
-    encode_reply(mut output, .NullBulk)
-    encode_reply(mut output, .NullArray)
-    encode_reply(mut output, .Array([.Integer(1), .BulkBytes(b"ok")]))
+    encode_reply_for_version(mut output, .SimpleString("PONG"), 2)
+    encode_reply_for_version(mut output, .Error("ERR boom"), 2)
+    encode_reply_for_version(mut output, .Integer(-42), 2)
+    encode_reply_for_version(mut output, .BulkString("hi"), 2)
+    encode_reply_for_version(mut output, .NullBulk, 2)
+    encode_reply_for_version(mut output, .NullArray, 2)
+    encode_reply_for_version(mut output, .Array([.Integer(1), .BulkBytes(b"ok")]), 2)
     assert output.to_str()? == "+PONG\r\n-ERR boom\r\n:-42\r\n$2\r\nhi\r\n$-1\r\n*-1\r\n*2\r\n:1\r\n$2\r\nok\r\n"
+
+    let v3 = std.bytes.Bytes.new()
+    encode_reply_for_version(mut v3, .NullBulk, 3)
+    encode_reply_for_version(mut v3, .Push([.BulkString("message")]), 3)
+    assert v3.to_str()? == "_\r\n>1\r\n$7\r\nmessage\r\n"
 }

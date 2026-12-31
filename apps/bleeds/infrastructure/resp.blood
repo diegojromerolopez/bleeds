@@ -10,8 +10,8 @@ pub const MAX_MULTIBULK_LENGTH: i64 = 1_048_576
 /// Maximum bulk string payload length accepted on the wire (512 MiB).
 pub const MAX_BULK_LENGTH: i64 = 536_870_912
 
-/// Encodes a single `Reply` into `output` in RESP2 wire format.
-pub fn encode_reply(mut output: std.bytes.Bytes, reply: Reply) {
+/// Encodes a single `Reply` into `output` for RESP2 (`protocol_version == 2`) or RESP3 (`3`).
+pub fn encode_reply_for_version(mut output: std.bytes.Bytes, reply: Reply, protocol_version: u8) {
     match reply {
         .SimpleString(text) => {
             output.push_byte('+')
@@ -28,6 +28,20 @@ pub fn encode_reply(mut output: std.bytes.Bytes, reply: Reply) {
             output.push_i64(number)
             output.push_str("\r\n")
         },
+        .Double(number) => {
+            let formatted = format_redis_f64(number)
+            if protocol_version >= 3 {
+                output.push_byte(',')
+                output.push_bytes(formatted)
+                output.push_str("\r\n")
+            } else {
+                output.push_byte('$')
+                output.push_u64(formatted.len())
+                output.push_str("\r\n")
+                output.push_bytes(formatted)
+                output.push_str("\r\n")
+            }
+        },
         .BulkBytes(payload) => {
             output.push_byte('$')
             output.push_u64(payload.len())
@@ -43,19 +57,55 @@ pub fn encode_reply(mut output: std.bytes.Bytes, reply: Reply) {
             output.push_str("\r\n")
         },
         .NullBulk => {
-            output.push_str("$-1\r\n")
+            if protocol_version >= 3 {
+                output.push_str("_\r\n")
+            } else {
+                output.push_str("$-1\r\n")
+            }
         },
         .NullArray => {
-            output.push_str("*-1\r\n")
+            if protocol_version >= 3 {
+                output.push_str("_\r\n")
+            } else {
+                output.push_str("*-1\r\n")
+            }
         },
         .Array(items) => {
             output.push_byte('*')
             output.push_u64(items.len())
             output.push_str("\r\n")
             for item in items {
-                encode_reply(mut output, item)
+                encode_reply_for_version(mut output, item, protocol_version)
             }
         },
+        .Map(pairs) => {
+            if protocol_version >= 3 {
+                output.push_byte('%')
+                output.push_u64(pairs.len())
+                output.push_str("\r\n")
+            } else {
+                output.push_byte('*')
+                output.push_u64(pairs.len() * 2)
+                output.push_str("\r\n")
+            }
+            for pair in pairs {
+                encode_reply_for_version(mut output, pair.0, protocol_version)
+                encode_reply_for_version(mut output, pair.1, protocol_version)
+            }
+        },
+        .Push(items) => {
+            if protocol_version >= 3 {
+                output.push_byte('>')
+            } else {
+                output.push_byte('*')
+            }
+            output.push_u64(items.len())
+            output.push_str("\r\n")
+            for item in items {
+                encode_reply_for_version(mut output, item, protocol_version)
+            }
+        },
+        .NoReply => (),
     }
 }
 

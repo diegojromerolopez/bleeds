@@ -86,3 +86,62 @@ test "MULTI, EXEC, DISCARD, and WATCH enforce transaction semantics" {
         assert run_command(mut store, mut session, [b"EXEC"]).reply is .NullArray
     }
 }
+
+test "bitmaps, bitfield, geo, and hyperloglog commands operate end-to-end" {
+    provide { std.sys.Clock.Test, Journal.None } {
+        let store = Store.new()
+        let session = ClientSession.new()
+
+        let _ = run_command(mut store, mut session, [b"SET", b"bm", b"foobar"])
+        assert run_command(mut store, mut session, [b"BITCOUNT", b"bm"]).reply is .Integer(26)
+        assert run_command(mut store, mut session, [b"BITPOS", b"bm", b"1"]).reply is .Integer(1)
+        assert run_command(mut store, mut session, [b"BITFIELD", b"bf", b"SET", b"u8", b"0", b"10", b"INCRBY", b"u8", b"0", b"5"]).reply is .Array(_)
+
+        assert run_command(mut store, mut session, [b"GEOADD", b"sicily", b"13.361389", b"38.115556", b"Palermo", b"15.087269", b"37.502669", b"Catania"]).reply is .Integer(2)
+        assert run_command(mut store, mut session, [b"GEODIST", b"sicily", b"Palermo", b"Catania", b"km"]).reply is .BulkBytes(_)
+        assert run_command(mut store, mut session, [b"GEOHASH", b"sicily", b"Palermo"]).reply is .Array(_)
+
+        assert run_command(mut store, mut session, [b"PFADD", b"h1", b"a", b"b", b"c"]).reply is .Integer(1)
+        assert run_command(mut store, mut session, [b"PFADD", b"h2", b"c", b"d", b"e"]).reply is .Integer(1)
+        assert run_command(mut store, mut session, [b"PFMERGE", b"h3", b"h1", b"h2"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"PFCOUNT", b"h3"]).reply is .Integer(5)
+    }
+}
+
+test "streams, consumer groups, pubsub, and Lua scripting execute accurately" {
+    provide { std.sys.Clock.Test, Journal.None } {
+        let store = Store.new()
+        let session = ClientSession.new()
+        session.client_id = 42
+
+        assert run_command(mut store, mut session, [b"XADD", b"s", b"1-1", b"k", b"v"]).reply is .BulkBytes(_)
+        assert run_command(mut store, mut session, [b"XLEN", b"s"]).reply is .Integer(1)
+        assert run_command(mut store, mut session, [b"XGROUP", b"CREATE", b"s", b"g1", b"0"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"XREADGROUP", b"GROUP", b"g1", b"c1", b"STREAMS", b"s", b">"]).reply is .Array(_)
+        assert run_command(mut store, mut session, [b"XACK", b"s", b"g1", b"1-1"]).reply is .Integer(1)
+
+        let sub = run_command(mut store, mut session, [b"SUBSCRIBE", b"ch1"])
+        assert sub.extra_replies.len() == 1
+        let other = ClientSession.new()
+        other.client_id = 99
+        assert run_command(mut store, mut other, [b"PUBLISH", b"ch1", b"hello"]).reply is .Integer(1)
+        assert store.pending_deliveries.len() == 1
+        let _ = run_command(mut store, mut session, [b"UNSUBSCRIBE", b"ch1"])
+
+        match run_command(
+            mut store,
+            mut session,
+            [b"EVAL", b"redis.call('SET', KEYS[1], ARGV[1]); return redis.call('GET', KEYS[1])", b"1", b"lk", b"lv"],
+        ).reply {
+            .BulkBytes(bytes) => assert bytes.view_of().eq(b"lv"),
+            _ => assert false,
+        }
+
+        let lib: Vec<u8> = b"#!lua name=demo\nredis.register_function('echo_arg', function(KEYS, ARGV) return ARGV[1] end)\n"
+        assert run_command(mut store, mut session, [b"FUNCTION", b"LOAD", lib]).reply is .BulkString("demo")
+        match run_command(mut store, mut session, [b"FCALL", b"echo_arg", b"0", b"works"]).reply {
+            .BulkBytes(bytes) => assert bytes.view_of().eq(b"works"),
+            _ => assert false,
+        }
+    }
+}

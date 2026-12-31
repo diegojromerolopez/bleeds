@@ -1,0 +1,1429 @@
+/// Command handlers for Sorted Sets (full ZSet suite), Geospatial, and HyperLogLog commands.
+namespace bleeds
+
+/// Parsed lexicographical range bound (`-`, `+`, `[bytes`, `(bytes`).
+priv enum LexBound {
+    NegInf
+    PosInf
+    Inclusive(Vec<u8>)
+    Exclusive(Vec<u8>)
+}
+
+priv fn parse_lex_bound(bytes: [u8]) -> LexBound fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.InvalidLexRange
+    }
+    if bytes.len() == 1 && bytes[0] == '-' {
+        return .NegInf
+    }
+    if bytes.len() == 1 && bytes[0] == '+' {
+        return .PosInf
+    }
+    if bytes[0] == '[' {
+        return .Inclusive(bytes[1..bytes.len()].to_vec())
+    }
+    if bytes[0] == '(' {
+        return .Exclusive(bytes[1..bytes.len()].to_vec())
+    }
+    fail Error.InvalidLexRange
+}
+
+priv fn member_in_lex_bounds(member: [u8], minimum: LexBound, maximum: LexBound) -> bool {
+    let above_min = match minimum {
+        .NegInf => true,
+        .PosInf => false,
+        .Inclusive(bound) => member.cmp(bound) != .Less,
+        .Exclusive(bound) => member.cmp(bound) == .Greater,
+    }
+    let below_max = match maximum {
+        .PosInf => true,
+        .NegInf => false,
+        .Inclusive(bound) => member.cmp(bound) != .Greater,
+        .Exclusive(bound) => member.cmp(bound) == .Less,
+    }
+    above_min && below_max
+}
+
+priv fn zset_replies(entries: [ScoredMember], with_scores: bool, protocol_version: u8) -> Reply {
+    let replies: Vec<Reply> = []
+    for index in 0..entries.len() {
+        let member = entries[index].member.clone()
+        if with_scores {
+            let score = entries[index].score
+            if protocol_version >= 3 {
+                replies.push(.Array([.BulkBytes(move member), .Double(score)]))
+            } else {
+                replies.push(.BulkBytes(move member))
+                replies.push(.BulkBytes(format_redis_f64(score)))
+            }
+        } else {
+            replies.push(.BulkBytes(move member))
+        }
+    }
+    .Array(move replies)
+}
+
+priv fn apply_zset_limit(
+    matched: [ScoredMember],
+    has_limit: bool,
+    limit_offset: i64,
+    limit_count: i64,
+) -> Vec<ScoredMember> {
+    if !has_limit {
+        return [ScoredMember { member: e.member.clone(), score: e.score } for e in matched]
+    }
+    if limit_offset < 0 || limit_offset.to_u64() >= matched.len() {
+        return []
+    }
+    let start = limit_offset.to_u64()
+    let end = if limit_count < 0 {
+        matched.len()
+    } else {
+        std.num.min(matched.len(), start + limit_count.to_u64())
+    }
+    [ScoredMember { member: matched[idx].member.clone(), score: matched[idx].score } for idx in start..end]
+}
+
+priv fn resolve_zadd_condition(
+    only_nx: bool,
+    only_xx: bool,
+    only_gt: bool,
+    only_lt: bool,
+) -> Result<ZAddCondition, str> {
+    if only_nx && only_xx {
+        return .Err("ERR XX and NX options at the same time are not compatible")
+    }
+    if ((only_gt || only_lt) && only_nx) || (only_gt && only_lt) {
+        return .Err("ERR GT, LT, and/or NX options at the same time are not compatible")
+    }
+    if only_nx {
+        .Ok(.IfAbsent)
+    } else if only_xx && only_gt {
+        .Ok(.IfPresentAndGreater)
+    } else if only_xx && only_lt {
+        .Ok(.IfPresentAndLess)
+    } else if only_xx {
+        .Ok(.IfPresent)
+    } else if only_gt {
+        .Ok(.IfGreater)
+    } else if only_lt {
+        .Ok(.IfLess)
+    } else {
+        .Ok(.Always)
+    }
+}
+
+/// Loads a key as a member->score map for `ZUNION`/`ZINTER`/`ZDIFF` (supports both ZSet and Set!).
+priv fn load_zset_or_set_scores(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Map<Vec<u8>, f64> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return Map.new()
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return Map.new()
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .ZSet(scores) => scores.clone(),
+        .Set(members) => {
+            let map: Map<Vec<u8>, f64> = Map.new()
+            for member in members.keys_view() {
+                map.insert(member.clone(), 1.0)
+            }
+            map
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ZAggregate {
+    Sum
+    Min
+    Max
+}
+
+priv fn scale_score(score: f64, weight: f64) -> f64 {
+    let product = score * weight
+    if product.is_nan() { 0.0 } else { product }
+}
+
+priv fn combine_scores(left: f64, right: f64, agg: ZAggregate) -> f64 {
+    match agg {
+        .Sum => {
+            let sum = left + right
+            if sum.is_nan() { 0.0 } else { sum }
+        },
+        .Min => if right < left { right } else { left },
+        .Max => if right > left { right } else { left },
+    }
+}
+
+priv fn sorted_from_score_map(scores: Map<Vec<u8>, f64>) -> Vec<ScoredMember> {
+    let entries: Vec<ScoredMember> = Vec.with_capacity(scores.len())
+    let keys = scores.keys_view()
+    let vals = scores.values_view()
+    for idx in 0..keys.len() {
+        entries.push(ScoredMember { member: keys[idx].clone(), score: vals[idx] })
+    }
+    entries.sort_by { left, right =>
+        if left.score < right.score {
+            .Less
+        } else if left.score > right.score {
+            .Greater
+        } else {
+            left.member.cmp(right.member)
+        }
+    }
+    entries
+}
+
+/// Replaces `destination` with `scores` (or removes `destination` if empty).
+priv fn store_zset_map(
+    mut store: Store,
+    database: DbIndex,
+    destination: [u8],
+    move scores: Map<Vec<u8>, f64>,
+) -> i64 {
+    let count = scores.len().to_i64()
+    if count == 0 {
+        let _ = store.databases[database].entries.remove(destination.to_vec())
+    } else {
+        store.databases[database].entries.insert(
+            destination.to_vec(),
+            Entry { value: .ZSet(move scores), expire_at_ms: .None },
+        )
+    }
+    touch_revision(mut store, database, destination)
+    count
+}
+
+/// Executes `ZRANGE`/`ZREVRANGE`/`ZRANGESTORE` query selection.
+priv fn select_zrange_entries(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    min_arg: [u8],
+    max_arg: [u8],
+    by_score: bool,
+    by_lex: bool,
+    reverse: bool,
+    has_limit: bool,
+    limit_offset: i64,
+    limit_count: i64,
+) -> Vec<ScoredMember> needs { std.sys.Clock } fails { Error } {
+    if by_score {
+        let minimum = parse_score_bound(if reverse { max_arg } else { min_arg })?
+        let maximum = parse_score_bound(if reverse { min_arg } else { max_arg })?
+        let entries = zset_sorted_entries(mut store, database, key)?
+        if reverse { entries.reverse() }
+        let matched: Vec<ScoredMember> = [
+            ScoredMember { member: entry.member.clone(), score: entry.score }
+            for entry in entries
+            if score_in_bounds(entry.score, minimum, maximum)
+        ]
+        apply_zset_limit(matched, has_limit, limit_offset, limit_count)
+    } else if by_lex {
+        let minimum = parse_lex_bound(if reverse { max_arg } else { min_arg })?
+        let maximum = parse_lex_bound(if reverse { min_arg } else { max_arg })?
+        let entries = zset_sorted_entries(mut store, database, key)?
+        if reverse { entries.reverse() }
+        let matched: Vec<ScoredMember> = [
+            ScoredMember { member: entry.member.clone(), score: entry.score }
+            for entry in entries
+            if member_in_lex_bounds(entry.member, minimum, maximum)
+        ]
+        apply_zset_limit(matched, has_limit, limit_offset, limit_count)
+    } else {
+        let start = parse_redis_i64(min_arg)?
+        let stop = parse_redis_i64(max_arg)?
+        let entries = zset_sorted_entries(mut store, database, key)?
+        if reverse { entries.reverse() }
+        let range = normalize_inclusive_range(start, stop, entries.len())
+        if range.is_empty {
+            []
+        } else {
+            [
+                ScoredMember { member: entries[idx].member.clone(), score: entries[idx].score }
+                for idx in range.start..=range.stop
+            ]
+        }
+    }
+}
+
+/// Dispatches all Sorted Set commands.
+pub fn handle_zset(
+    mut store: Store,
+    session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let database = session.selected_database
+    let argument_count = arguments.len()
+    match name {
+        "ZADD" => {
+            if argument_count < 4 { return wrong_arity("zadd") }
+            let only_nx = false
+            let only_xx = false
+            let only_gt = false
+            let only_lt = false
+            let return_changed = false
+            let increment = false
+            let index: u64 = 2
+            while index < argument_count {
+                match upper_ascii(arguments[index]) {
+                    "NX" => { only_nx = true; index += 1 },
+                    "XX" => { only_xx = true; index += 1 },
+                    "GT" => { only_gt = true; index += 1 },
+                    "LT" => { only_lt = true; index += 1 },
+                    "CH" => { return_changed = true; index += 1 },
+                    "INCR" => { increment = true; index += 1 },
+                    _ => break,
+                }
+            }
+            let condition = match resolve_zadd_condition(only_nx, only_xx, only_gt, only_lt) {
+                .Ok(resolved) => resolved,
+                .Err(message) => return error_outcome(message),
+            }
+            let remaining = argument_count - index
+            if remaining == 0 || remaining % 2 != 0 { fail Error.SyntaxError }
+            if increment && remaining != 2 {
+                return error_outcome("ERR INCR option supports a single increment-element pair")
+            }
+            let items: Vec<ScoredMember> = []
+            while index + 1 < argument_count {
+                let score = parse_redis_f64(arguments[index], true)?
+                items.push(ScoredMember { member: arguments[index + 1].clone(), score: score })
+                index += 2
+            }
+            let options = ZAddOptions { condition: condition, return_changed: return_changed, increment: increment }
+            let (count, increment_score) = zset_add(mut store, database, arguments[1], items, options)?
+            if count > 0 || increment_score is .Some(_) {
+                notify_keyspace_event(mut store, database, 'z', "zadd", arguments[1])
+            }
+            record_mutation(database, arguments)
+            if increment {
+                match increment_score {
+                    .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
+                    .None => CommandOutcome.keep_open(.NullBulk),
+                }
+            } else {
+                integer_outcome(count)
+            }
+        },
+        "ZREM" => {
+            if argument_count < 3 { return wrong_arity("zrem") }
+            let removed = zset_rem(mut store, database, arguments[1], arguments[2..argument_count])?
+            if removed > 0 {
+                notify_keyspace_event(mut store, database, 'z', "zrem", arguments[1])
+                record_mutation(database, arguments)
+            }
+            integer_outcome(removed)
+        },
+        "ZSCORE" => {
+            if argument_count != 3 { return wrong_arity("zscore") }
+            match zset_score(mut store, database, arguments[1], arguments[2])? {
+                .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "ZMSCORE" => {
+            if argument_count < 3 { return wrong_arity("zmscore") }
+            let replies: Vec<Reply> = []
+            for index in 2..argument_count {
+                match zset_score(mut store, database, arguments[1], arguments[index])? {
+                    .Some(score) => replies.push(.BulkBytes(format_redis_f64(score))),
+                    .None => replies.push(.NullBulk),
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "ZCARD" => {
+            if argument_count != 2 { return wrong_arity("zcard") }
+            integer_outcome(zset_card(mut store, database, arguments[1])?)
+        },
+        "ZINCRBY" => {
+            if argument_count != 4 { return wrong_arity("zincrby") }
+            let delta = parse_redis_f64(arguments[2], true)?
+            let options = ZAddOptions { increment: true }
+            let (_, score_opt) = zset_add(
+                mut store,
+                database,
+                arguments[1],
+                [ScoredMember { member: arguments[3].clone(), score: delta }],
+                options,
+            )?
+            record_mutation(database, arguments)
+            match score_opt {
+                .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "ZCOUNT" => {
+            if argument_count != 4 { return wrong_arity("zcount") }
+            let minimum = parse_score_bound(arguments[2])?
+            let maximum = parse_score_bound(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let count: i64 = 0
+            for index in 0..entries.len() {
+                if score_in_bounds(entries[index].score, minimum, maximum) {
+                    count += 1
+                }
+            }
+            integer_outcome(count)
+        },
+        "ZLEXCOUNT" => {
+            if argument_count != 4 { return wrong_arity("zlexcount") }
+            let minimum = parse_lex_bound(arguments[2])?
+            let maximum = parse_lex_bound(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let count: i64 = 0
+            for entry in entries {
+                if member_in_lex_bounds(entry.member, minimum, maximum) {
+                    count += 1
+                }
+            }
+            integer_outcome(count)
+        },
+        "ZRANK" | "ZREVRANK" => {
+            if argument_count < 3 || argument_count > 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let with_score = argument_count == 4 && upper_ascii(arguments[3]) == "WITHSCORE"
+            if argument_count == 4 && !with_score { fail Error.SyntaxError }
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let total = entries.len()
+            for index in 0..total {
+                if entries[index].member.view_of().eq(arguments[2]) {
+                    let rank: i64 = if name == "ZRANK" { index.to_i64() } else { (total - 1 - index).to_i64() }
+                    if with_score {
+                        return CommandOutcome.keep_open(
+                            .Array([.Integer(rank), .BulkBytes(format_redis_f64(entries[index].score))]),
+                        )
+                    }
+                    return integer_outcome(rank)
+                }
+            }
+            if with_score {
+                CommandOutcome.keep_open(.NullArray)
+            } else {
+                CommandOutcome.keep_open(.NullBulk)
+            }
+        },
+        "ZRANGE" | "ZREVRANGE" => {
+            if argument_count < 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let reverse = name == "ZREVRANGE"
+            let by_score = false
+            let by_lex = false
+            let with_scores = false
+            let limit_offset: i64 = 0
+            let limit_count: i64 = -1
+            let has_limit = false
+            let option_index: u64 = 4
+            while option_index < argument_count {
+                let option = upper_ascii(arguments[option_index])
+                if option == "WITHSCORES" { with_scores = true; option_index += 1 }
+                else if option == "REV" && name == "ZRANGE" { reverse = true; option_index += 1 }
+                else if option == "BYSCORE" && name == "ZRANGE" { by_score = true; option_index += 1 }
+                else if option == "BYLEX" && name == "ZRANGE" { by_lex = true; option_index += 1 }
+                else if option == "LIMIT" && name == "ZRANGE" && option_index + 2 < argument_count {
+                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
+                    limit_count = parse_redis_i64(arguments[option_index + 2])?
+                    has_limit = true
+                    option_index += 3
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            if by_score && by_lex {
+                return error_outcome("ERR syntax error, BYSCORE and BYLEX options are not compatible")
+            }
+            if has_limit && !by_score && !by_lex {
+                return error_outcome("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX")
+            }
+            if with_scores && by_lex {
+                return error_outcome("ERR syntax error, WITHSCORES not supported in combination with BYLEX")
+            }
+            let selected = select_zrange_entries(
+                mut store, database, arguments[1], arguments[2], arguments[3],
+                by_score, by_lex, reverse, has_limit, limit_offset, limit_count,
+            )?
+            CommandOutcome.keep_open(zset_replies(selected, with_scores, session.protocol_version))
+        },
+        "ZRANGESTORE" => {
+            if argument_count < 5 { return wrong_arity("zrangestore") }
+            let reverse = false
+            let by_score = false
+            let by_lex = false
+            let limit_offset: i64 = 0
+            let limit_count: i64 = -1
+            let has_limit = false
+            let option_index: u64 = 5
+            while option_index < argument_count {
+                let option = upper_ascii(arguments[option_index])
+                if option == "REV" { reverse = true; option_index += 1 }
+                else if option == "BYSCORE" { by_score = true; option_index += 1 }
+                else if option == "BYLEX" { by_lex = true; option_index += 1 }
+                else if option == "LIMIT" && option_index + 2 < argument_count {
+                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
+                    limit_count = parse_redis_i64(arguments[option_index + 2])?
+                    has_limit = true
+                    option_index += 3
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            if by_score && by_lex {
+                return error_outcome("ERR syntax error, BYSCORE and BYLEX options are not compatible")
+            }
+            if has_limit && !by_score && !by_lex {
+                return error_outcome("ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX")
+            }
+            let selected = select_zrange_entries(
+                mut store, database, arguments[2], arguments[3], arguments[4],
+                by_score, by_lex, reverse, has_limit, limit_offset, limit_count,
+            )?
+            let dest_map: Map<Vec<u8>, f64> = Map.new()
+            for item in selected {
+                dest_map.insert(item.member.clone(), item.score)
+            }
+            let stored = store_zset_map(mut store, database, arguments[1], move dest_map)
+            record_mutation(database, arguments)
+            integer_outcome(stored)
+        },
+        "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" => {
+            if argument_count < 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let reverse = name == "ZREVRANGEBYSCORE"
+            let with_scores = false
+            let limit_offset: i64 = 0
+            let limit_count: i64 = -1
+            let has_limit = false
+            let option_index: u64 = 4
+            while option_index < argument_count {
+                let option = upper_ascii(arguments[option_index])
+                if option == "WITHSCORES" { with_scores = true; option_index += 1 }
+                else if option == "LIMIT" && option_index + 2 < argument_count {
+                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
+                    limit_count = parse_redis_i64(arguments[option_index + 2])?
+                    has_limit = true
+                    option_index += 3
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let selected = select_zrange_entries(
+                mut store, database, arguments[1], arguments[2], arguments[3],
+                true, false, reverse, has_limit, limit_offset, limit_count,
+            )?
+            CommandOutcome.keep_open(zset_replies(selected, with_scores, session.protocol_version))
+        },
+        "ZRANGEBYLEX" | "ZREVRANGEBYLEX" => {
+            if argument_count < 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let reverse = name == "ZREVRANGEBYLEX"
+            let limit_offset: i64 = 0
+            let limit_count: i64 = -1
+            let has_limit = false
+            let option_index: u64 = 4
+            while option_index < argument_count {
+                let option = upper_ascii(arguments[option_index])
+                if option == "LIMIT" && option_index + 2 < argument_count {
+                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
+                    limit_count = parse_redis_i64(arguments[option_index + 2])?
+                    has_limit = true
+                    option_index += 3
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let selected = select_zrange_entries(
+                mut store, database, arguments[1], arguments[2], arguments[3],
+                false, true, reverse, has_limit, limit_offset, limit_count,
+            )?
+            CommandOutcome.keep_open(zset_replies(selected, false, session.protocol_version))
+        },
+        "ZREMRANGEBYRANK" => {
+            if argument_count != 4 { return wrong_arity("zremrangebyrank") }
+            let start = parse_redis_i64(arguments[2])?
+            let stop = parse_redis_i64(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let range = normalize_inclusive_range(start, stop, entries.len())
+            if range.is_empty { return integer_outcome(0) }
+            let to_remove: Vec<Vec<u8>> = [entries[index].member.clone() for index in range.start..=range.stop]
+            let removed = zset_rem(mut store, database, arguments[1], to_remove)?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "ZREMRANGEBYSCORE" => {
+            if argument_count != 4 { return wrong_arity("zremrangebyscore") }
+            let minimum = parse_score_bound(arguments[2])?
+            let maximum = parse_score_bound(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let to_remove: Vec<Vec<u8>> = [
+                entry.member.clone()
+                for entry in entries
+                if score_in_bounds(entry.score, minimum, maximum)
+            ]
+            if to_remove.len() == 0 { return integer_outcome(0) }
+            let removed = zset_rem(mut store, database, arguments[1], to_remove)?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "ZREMRANGEBYLEX" => {
+            if argument_count != 4 { return wrong_arity("zremrangebylex") }
+            let minimum = parse_lex_bound(arguments[2])?
+            let maximum = parse_lex_bound(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let to_remove: Vec<Vec<u8>> = [
+                entry.member.clone()
+                for entry in entries
+                if member_in_lex_bounds(entry.member, minimum, maximum)
+            ]
+            if to_remove.len() == 0 { return integer_outcome(0) }
+            let removed = zset_rem(mut store, database, arguments[1], to_remove)?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "ZPOPMIN" | "ZPOPMAX" => {
+            if argument_count < 2 || argument_count > 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let has_count = argument_count == 3
+            let count: u64 = if has_count {
+                let raw = parse_redis_i64(arguments[2])?
+                if raw < 0 { fail Error.OutOfRange }
+                raw.to_u64()
+            } else {
+                1
+            }
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            if name == "ZPOPMAX" { entries.reverse() }
+            let take_count = std.num.min(count, entries.len())
+            let popped: Vec<ScoredMember> = [
+                ScoredMember { member: entries[index].member.clone(), score: entries[index].score }
+                for index in 0..take_count
+            ]
+            let to_remove: Vec<Vec<u8>> = [item.member.clone() for item in popped]
+            if to_remove.len() > 0 {
+                let _ = zset_rem(mut store, database, arguments[1], to_remove)?
+                record_mutation(database, arguments)
+            }
+            if !has_count && session.protocol_version >= 3 {
+                // ZPOPMIN/ZPOPMAX without COUNT returns flat [member, double] in RESP3.
+                let flat: Vec<Reply> = []
+                for item in popped {
+                    flat.push(.BulkBytes(item.member.clone()))
+                    flat.push(.Double(item.score))
+                }
+                CommandOutcome.keep_open(.Array(move flat))
+            } else {
+                CommandOutcome.keep_open(zset_replies(popped, true, session.protocol_version))
+            }
+        },
+        "ZMPOP" => {
+            if argument_count < 4 { return wrong_arity("zmpop") }
+            let raw_numkeys = parse_redis_i64(arguments[1]) catch {
+                Error.NotInteger => return error_outcome("ERR numkeys should be greater than 0"),
+                error => fail error,
+            }
+            if raw_numkeys <= 0 {
+                return error_outcome("ERR numkeys should be greater than 0")
+            }
+            let numkeys = raw_numkeys.to_u64()
+            if 2 + numkeys >= argument_count { fail Error.SyntaxError }
+            let direction = upper_ascii(arguments[2 + numkeys])
+            if direction != "MIN" && direction != "MAX" { fail Error.SyntaxError }
+            let count: u64 = 1
+            let opt_idx = 3 + numkeys
+            if opt_idx < argument_count {
+                if opt_idx + 2 != argument_count || upper_ascii(arguments[opt_idx]) != "COUNT" {
+                    fail Error.SyntaxError
+                }
+                let raw_count = parse_redis_i64(arguments[opt_idx + 1]) catch {
+                    Error.NotInteger => return error_outcome("ERR count should be greater than 0"),
+                    error => fail error,
+                }
+                if raw_count <= 0 {
+                    return error_outcome("ERR count should be greater than 0")
+                }
+                count = raw_count.to_u64()
+            }
+            for key_idx in 0..numkeys {
+                let key = arguments[2 + key_idx]
+                let entries = zset_sorted_entries(mut store, database, key)?
+                if entries.len() == 0 { continue }
+                if direction == "MAX" { entries.reverse() }
+                let take_count = std.num.min(count, entries.len())
+                let popped: Vec<ScoredMember> = [
+                    ScoredMember { member: entries[i].member.clone(), score: entries[i].score }
+                    for i in 0..take_count
+                ]
+                let to_remove: Vec<Vec<u8>> = [item.member.clone() for item in popped]
+                let _ = zset_rem(mut store, database, key, to_remove)?
+                record_mutation(database, arguments)
+                let pair_replies: Vec<Reply> = [
+                    Reply.Array([.BulkBytes(item.member.clone()), .Double(item.score)])
+                    for item in popped
+                ]
+                return CommandOutcome.keep_open(.Array([.BulkBytes(key.clone()), .Array(move pair_replies)]))
+            }
+            CommandOutcome.keep_open(.NullArray)
+        },
+        "ZRANDMEMBER" => {
+            if argument_count < 2 || argument_count > 4 { return wrong_arity("zrandmember") }
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let total = entries.len()
+            if argument_count == 2 {
+                if total == 0 { return CommandOutcome.keep_open(.NullBulk) }
+                let pick = next_random_index(mut store, total)
+                return CommandOutcome.keep_open(.BulkBytes(entries[pick].member.clone()))
+            }
+            let raw_count = parse_redis_i64(arguments[2])?
+            let with_scores = false
+            if argument_count == 4 {
+                if upper_ascii(arguments[3]) != "WITHSCORES" { fail Error.SyntaxError }
+                with_scores = true
+            }
+            if raw_count == std.i64.MIN {
+                return error_outcome("ERR value is out of range")
+            }
+            let abs_count = raw_count.unsigned_abs()
+            if with_scores && abs_count > 4_611_686_018_427_387_903 {
+                return error_outcome("ERR value is out of range")
+            }
+            if raw_count == 0 || total == 0 {
+                return CommandOutcome.keep_open(.Array([]))
+            }
+            let chosen: Vec<ScoredMember> = []
+            if raw_count > 0 {
+                let pool: Vec<u64> = [idx for idx in 0..total]
+                let take_count = std.num.min(abs_count, total)
+                for _ in 0..take_count {
+                    let pick = next_random_index(mut store, pool.len())
+                    let idx = pool.swap_remove(pick) ?? 0
+                    chosen.push(ScoredMember { member: entries[idx].member.clone(), score: entries[idx].score })
+                }
+            } else {
+                for _ in 0..abs_count {
+                    let idx = next_random_index(mut store, total)
+                    chosen.push(ScoredMember { member: entries[idx].member.clone(), score: entries[idx].score })
+                }
+            }
+            CommandOutcome.keep_open(zset_replies(chosen, with_scores, session.protocol_version))
+        },
+        "ZUNION" | "ZUNIONSTORE" | "ZINTER" | "ZINTERSTORE" | "ZINTERCARD" | "ZDIFF" | "ZDIFFSTORE" => {
+            handle_zset_algebra(mut store, session, name, arguments)?
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+/// Handles `ZUNION`, `ZUNIONSTORE`, `ZINTER`, `ZINTERSTORE`, `ZINTERCARD`, `ZDIFF`, `ZDIFFSTORE`.
+priv fn handle_zset_algebra(
+    mut store: Store,
+    session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let database = session.selected_database
+    let argument_count = arguments.len()
+    let is_store = name == "ZUNIONSTORE" || name == "ZINTERSTORE" || name == "ZDIFFSTORE"
+    let is_diff = name == "ZDIFF" || name == "ZDIFFSTORE"
+    let is_card = name == "ZINTERCARD"
+    let numkeys_arg_idx: u64 = if is_store { 2 } else { 1 }
+    if argument_count <= numkeys_arg_idx {
+        return wrong_arity(lower_ascii(arguments[0]))
+    }
+    let raw_numkeys = parse_redis_i64(arguments[numkeys_arg_idx])?
+    if raw_numkeys <= 0 {
+        return error_outcome("ERR at least 1 input key is needed for '${lower_ascii(arguments[0])}' command")
+    }
+    let numkeys = raw_numkeys.to_u64()
+    let first_key_idx = numkeys_arg_idx + 1
+    if first_key_idx + numkeys > argument_count {
+        fail Error.SyntaxError
+    }
+    let weights: Vec<f64> = Vec.filled(numkeys, 1.0)
+    let aggregate = ZAggregate.Sum
+    let with_scores = false
+    let card_limit: u64 = 0
+    let opt_idx = first_key_idx + numkeys
+    while opt_idx < argument_count {
+        let option = upper_ascii(arguments[opt_idx])
+        if !is_diff && !is_card && option == "WEIGHTS" {
+            if opt_idx + numkeys >= argument_count { fail Error.SyntaxError }
+            for w_idx in 0..numkeys {
+                weights[w_idx] = parse_redis_f64(arguments[opt_idx + 1 + w_idx], true) catch {
+                    Error.NotFloat => return error_outcome("ERR weight value is not a float"),
+                    error => fail error,
+                }
+            }
+            opt_idx += 1 + numkeys
+        } else if !is_diff && !is_card && option == "AGGREGATE" {
+            if opt_idx + 1 >= argument_count { fail Error.SyntaxError }
+            aggregate = match upper_ascii(arguments[opt_idx + 1]) {
+                "SUM" => .Sum,
+                "MIN" => .Min,
+                "MAX" => .Max,
+                _ => fail Error.SyntaxError,
+            }
+            opt_idx += 2
+        } else if !is_store && !is_card && option == "WITHSCORES" {
+            with_scores = true
+            opt_idx += 1
+        } else if is_card && option == "LIMIT" {
+            if opt_idx + 1 >= argument_count { fail Error.SyntaxError }
+            let raw_lim = parse_redis_i64(arguments[opt_idx + 1]) catch {
+                Error.NotInteger => return error_outcome("ERR LIMIT can't be negative"),
+                error => fail error,
+            }
+            if raw_lim < 0 {
+                return error_outcome("ERR LIMIT can't be negative")
+            }
+            card_limit = raw_lim.to_u64()
+            opt_idx += 2
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    let inputs: Vec<Map<Vec<u8>, f64>> = Vec.with_capacity(numkeys)
+    for k_idx in 0..numkeys {
+        inputs.push(load_zset_or_set_scores(mut store, database, arguments[first_key_idx + k_idx])?)
+    }
+    let result_map: Map<Vec<u8>, f64> = Map.new()
+    if name == "ZUNION" || name == "ZUNIONSTORE" {
+        for set_idx in 0..numkeys {
+            let weight = weights[set_idx]
+            let keys = inputs[set_idx].keys_view()
+            let vals = inputs[set_idx].values_view()
+            for item_idx in 0..keys.len() {
+                let member = keys[item_idx]
+                let scaled = scale_score(vals[item_idx], weight)
+                match result_map.get_cloned(member) {
+                    .Some(existing) => result_map.insert(member.clone(), combine_scores(existing, scaled, aggregate)),
+                    .None => result_map.insert(member.clone(), scaled),
+                }
+            }
+        }
+    } else if name == "ZDIFF" || name == "ZDIFFSTORE" {
+        let first_keys = inputs[0].keys_view()
+        let first_vals = inputs[0].values_view()
+        for item_idx in 0..first_keys.len() {
+            let member = first_keys[item_idx]
+            let excluded = for other_idx in 1..numkeys {
+                if inputs[other_idx].contains(member) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !excluded {
+                result_map.insert(member.clone(), first_vals[item_idx])
+            }
+        }
+    } else {
+        // ZINTER / ZINTERSTORE / ZINTERCARD
+        let first_keys = inputs[0].keys_view()
+        let first_vals = inputs[0].values_view()
+        for item_idx in 0..first_keys.len() {
+            let member = first_keys[item_idx]
+            let acc = scale_score(first_vals[item_idx], weights[0])
+            let in_all = for other_idx in 1..numkeys {
+                match inputs[other_idx].get_cloned(member) {
+                    .Some(other_score) => {
+                        let scaled = scale_score(other_score, weights[other_idx])
+                        acc = combine_scores(acc, scaled, aggregate)
+                    },
+                    .None => break false,
+                }
+            } else {
+                true
+            }
+            if in_all {
+                result_map.insert(member.clone(), acc)
+            }
+        }
+    }
+    if is_card {
+        let count = result_map.len()
+        let capped = if card_limit > 0 && count > card_limit { card_limit } else { count }
+        return integer_outcome(capped.to_i64())
+    }
+    if is_store {
+        let stored = store_zset_map(mut store, database, arguments[1], move result_map)
+        record_mutation(database, arguments)
+        return integer_outcome(stored)
+    }
+    let sorted = sorted_from_score_map(result_map)
+    CommandOutcome.keep_open(zset_replies(sorted, with_scores, session.protocol_version))
+}
+
+// ---------------------------------------------------------------------------
+// Geospatial Commands
+// ---------------------------------------------------------------------------
+
+/// Dispatches all Geospatial commands (`GEOADD`, `GEODIST`, `GEOHASH`, `GEOPOS`,
+/// `GEORADIUS*`, `GEOSEARCH`, `GEOSEARCHSTORE`).
+pub fn handle_geo(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "GEOADD" => {
+            if argument_count < 5 { return wrong_arity("geoadd") }
+            let only_nx = false
+            let only_xx = false
+            let return_changed = false
+            let index: u64 = 2
+            while index < argument_count {
+                match upper_ascii(arguments[index]) {
+                    "NX" => { only_nx = true; index += 1 },
+                    "XX" => { only_xx = true; index += 1 },
+                    "CH" => { return_changed = true; index += 1 },
+                    _ => break,
+                }
+            }
+            if only_nx && only_xx {
+                fail Error.SyntaxError
+            }
+            let remaining = argument_count - index
+            if remaining == 0 || remaining % 3 != 0 {
+                fail Error.SyntaxError
+            }
+            let items: Vec<ScoredMember> = []
+            while index + 2 < argument_count {
+                let lon = parse_redis_f64(arguments[index], false)?
+                let lat = parse_redis_f64(arguments[index + 1], false)?
+                if !geo_coords_valid(lon, lat) {
+                    let lon_str = std.text.from_utf8_lossy(arguments[index])
+                    let lat_str = std.text.from_utf8_lossy(arguments[index + 1])
+                    return error_outcome("ERR invalid longitude,latitude pair $lon_str,$lat_str")
+                }
+                let hash_bits = geo_encode_wgs84(lon, lat)
+                items.push(ScoredMember { member: arguments[index + 2].clone(), score: hash_bits.to_f64() })
+                index += 3
+            }
+            let condition = if only_nx { ZAddCondition.IfAbsent } else if only_xx { ZAddCondition.IfPresent } else { ZAddCondition.Always }
+            let (count, _) = zset_add(
+                mut store,
+                database,
+                arguments[1],
+                items,
+                ZAddOptions { condition: condition, return_changed: return_changed, increment: false },
+            )?
+            record_mutation(database, arguments)
+            integer_outcome(count)
+        },
+        "GEODIST" => {
+            if argument_count < 4 || argument_count > 5 { return wrong_arity("geodist") }
+            let unit_meters: f64 = if argument_count == 5 {
+                match parse_geo_unit(arguments[4]) {
+                    .Some(u) => u,
+                    .None => return error_outcome("ERR unsupported unit provided. please use M, KM, FT, MI"),
+                }
+            } else {
+                1.0
+            }
+            let first_score = zset_score(mut store, database, arguments[1], arguments[2])?
+            let second_score = zset_score(mut store, database, arguments[1], arguments[3])?
+            match (first_score, second_score) {
+                (.Some(s1), .Some(s2)) => {
+                    let (lon1, lat1) = geo_decode_wgs84(s1.to_u64())
+                    let (lon2, lat2) = geo_decode_wgs84(s2.to_u64())
+                    let dist = geo_distance_meters(lon1, lat1, lon2, lat2) / unit_meters
+                    CommandOutcome.keep_open(.BulkBytes(format_fixed_f64(dist, 4)))
+                },
+                _ => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "GEOHASH" => {
+            if argument_count < 2 { return wrong_arity("geohash") }
+            if ensure_live(mut store, database, arguments[1]) {
+                let _ = zset_card(mut store, database, arguments[1])?
+            }
+            let replies: Vec<Reply> = []
+            for index in 2..argument_count {
+                match zset_score(mut store, database, arguments[1], arguments[index])? {
+                    .Some(score) => replies.push(.BulkBytes(geo_hash_string(score.to_u64()))),
+                    .None => replies.push(.NullBulk),
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "GEOPOS" => {
+            if argument_count < 2 { return wrong_arity("geopos") }
+            if ensure_live(mut store, database, arguments[1]) {
+                let _ = zset_card(mut store, database, arguments[1])?
+            }
+            let replies: Vec<Reply> = []
+            for index in 2..argument_count {
+                match zset_score(mut store, database, arguments[1], arguments[index])? {
+                    .Some(score) => {
+                        let (lon, lat) = geo_decode_wgs84(score.to_u64())
+                        replies.push(.Array([
+                            .BulkBytes(format_redis_f64(lon)),
+                            .BulkBytes(format_redis_f64(lat)),
+                        ]))
+                    },
+                    .None => replies.push(.NullArray),
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "GEORADIUS" | "GEORADIUS_RO" | "GEORADIUSBYMEMBER" | "GEORADIUSBYMEMBER_RO" => {
+            handle_georadius(mut store, database, name, arguments)?
+        },
+        "GEOSEARCH" | "GEOSEARCHSTORE" => {
+            handle_geosearch(mut store, database, name, arguments)?
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+priv struct GeoQueryOptions {
+    with_coord: bool = false
+    with_dist: bool = false
+    with_hash: bool = false
+    sort_asc: bool = false
+    sort_desc: bool = false
+    count: Option<u64> = .None
+    any: bool = false
+    store_key: Option<Vec<u8>> = .None
+    store_dist_key: Option<Vec<u8>> = .None
+}
+
+priv fn parse_geo_trailing_options(
+    arguments: [Vec<u8>],
+    start_index: u64,
+    allow_store: bool,
+) -> Result<GeoQueryOptions, str> {
+    let opts = GeoQueryOptions {}
+    let idx = start_index
+    while idx < arguments.len() {
+        let token = upper_ascii(arguments[idx])
+        if token == "WITHCOORD" {
+            opts.with_coord = true
+            idx += 1
+        } else if token == "WITHDIST" {
+            opts.with_dist = true
+            idx += 1
+        } else if token == "WITHHASH" {
+            opts.with_hash = true
+            idx += 1
+        } else if token == "ASC" {
+            opts.sort_asc = true
+            opts.sort_desc = false
+            idx += 1
+        } else if token == "DESC" {
+            opts.sort_desc = true
+            opts.sort_asc = false
+            idx += 1
+        } else if token == "COUNT" {
+            if idx + 1 >= arguments.len() {
+                return .Err("ERR syntax error")
+            }
+            let raw = parse_redis_i64(arguments[idx + 1]) catch {
+                _ => return .Err("ERR value is not an integer or out of range"),
+            }
+            if raw <= 0 {
+                return .Err("ERR COUNT must be > 0")
+            }
+            opts.count = .Some(raw.to_u64())
+            idx += 2
+            if idx < arguments.len() && upper_ascii(arguments[idx]) == "ANY" {
+                opts.any = true
+                idx += 1
+            }
+        } else if token == "ANY" {
+            return .Err("ERR ANY option requires COUNT option")
+        } else if allow_store && token == "STORE" && idx + 1 < arguments.len() {
+            opts.store_key = .Some(arguments[idx + 1].clone())
+            idx += 2
+        } else if allow_store && token == "STOREDIST" && idx + 1 < arguments.len() {
+            opts.store_dist_key = .Some(arguments[idx + 1].clone())
+            idx += 2
+        } else {
+            return .Err("ERR syntax error")
+        }
+    }
+    if (opts.store_key is .Some(_) || opts.store_dist_key is .Some(_))
+        && (opts.with_coord || opts.with_dist || opts.with_hash)
+    {
+        return .Err("ERR STORE option in GEORADIUS is not compatible with WITHDIST, WITHHASH and WITHCOORDS options")
+    }
+    .Ok(move opts)
+}
+
+priv fn execute_geo_query(
+    mut store: Store,
+    database: DbIndex,
+    source_key: [u8],
+    center_lon: f64,
+    center_lat: f64,
+    shape: GeoShape,
+    unit_meters: f64,
+    opts: GeoQueryOptions,
+    store_override: Option<(Vec<u8>, bool)>,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let entries = zset_sorted_entries(mut store, database, source_key)?
+    let matches: Vec<GeoMatch> = []
+    for entry in entries {
+        let bits = entry.score.to_u64()
+        let (lon, lat) = geo_decode_wgs84(bits)
+        if geo_point_in_shape(center_lon, center_lat, lon, lat, shape) is .Some(dist_m) {
+            matches.push(GeoMatch {
+                member: entry.member.clone(),
+                distance_meters: dist_m,
+                score: bits,
+                longitude: lon,
+                latitude: lat,
+            })
+        }
+    }
+    if opts.any {
+        if opts.count is .Some(limit) && matches.len() > limit {
+            let trimmed: Vec<GeoMatch> = [
+                GeoMatch {
+                    member: matches[i].member.clone(),
+                    distance_meters: matches[i].distance_meters,
+                    score: matches[i].score,
+                    longitude: matches[i].longitude,
+                    latitude: matches[i].latitude,
+                }
+                for i in 0..limit
+            ]
+            matches = move trimmed
+        }
+    }
+    let should_sort_asc = opts.sort_asc || (!opts.sort_desc && opts.count is .Some(_) && !opts.any)
+    if should_sort_asc {
+        matches.sort_by { left, right =>
+            if left.distance_meters < right.distance_meters { .Less }
+            else if left.distance_meters > right.distance_meters { .Greater }
+            else { left.member.cmp(right.member) }
+        }
+    } else if opts.sort_desc {
+        matches.sort_by { left, right =>
+            if left.distance_meters > right.distance_meters { .Less }
+            else if left.distance_meters < right.distance_meters { .Greater }
+            else { right.member.cmp(left.member) }
+        }
+    } else if !opts.any {
+        // Put exact-center (distance == 0) matches first, matching Redis center-box-first order.
+        matches.sort_by { left, right =>
+            let left_zero = left.distance_meters == 0.0
+            let right_zero = right.distance_meters == 0.0
+            if left_zero && !right_zero { .Less }
+            else if !left_zero && right_zero { .Greater }
+            else if left.score < right.score { .Less }
+            else if left.score > right.score { .Greater }
+            else { left.member.cmp(right.member) }
+        }
+    }
+    if !opts.any {
+        if opts.count is .Some(limit) && matches.len() > limit {
+            let trimmed: Vec<GeoMatch> = [
+                GeoMatch {
+                    member: matches[i].member.clone(),
+                    distance_meters: matches[i].distance_meters,
+                    score: matches[i].score,
+                    longitude: matches[i].longitude,
+                    latitude: matches[i].latitude,
+                }
+                for i in 0..limit
+            ]
+            matches = move trimmed
+        }
+    }
+    let store_target: Option<(Vec<u8>, bool)> = match store_override {
+        .Some(pair) => .Some((pair.0.clone(), pair.1)),
+        .None => match opts.store_dist_key {
+            .Some(dest) => .Some((dest.clone(), true)),
+            .None => match opts.store_key {
+                .Some(dest) => .Some((dest.clone(), false)),
+                .None => .None,
+            },
+        },
+    }
+    if store_target is .Some((dest, store_dist)) {
+        let dest_map: Map<Vec<u8>, f64> = Map.new()
+        for item in matches {
+            let value = if store_dist { item.distance_meters / unit_meters } else { item.score.to_f64() }
+            dest_map.insert(item.member.clone(), value)
+        }
+        let stored = store_zset_map(mut store, database, dest, move dest_map)
+        record_mutation(database, arguments)
+        return integer_outcome(stored)
+    }
+    let rich = opts.with_coord || opts.with_dist || opts.with_hash
+    let replies: Vec<Reply> = Vec.with_capacity(matches.len())
+    for item in matches {
+        if !rich {
+            replies.push(.BulkBytes(item.member.clone()))
+        } else {
+            let row: Vec<Reply> = [.BulkBytes(item.member.clone())]
+            if opts.with_dist {
+                row.push(.BulkBytes(format_fixed_f64(item.distance_meters / unit_meters, 4)))
+            }
+            if opts.with_hash {
+                row.push(.Integer(item.score.to_i64()))
+            }
+            if opts.with_coord {
+                row.push(.Array([
+                    .BulkBytes(format_redis_f64(item.longitude)),
+                    .BulkBytes(format_redis_f64(item.latitude)),
+                ]))
+            }
+            replies.push(.Array(move row))
+        }
+    }
+    CommandOutcome.keep_open(.Array(move replies))
+}
+
+priv fn handle_georadius(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let by_member = name == "GEORADIUSBYMEMBER" || name == "GEORADIUSBYMEMBER_RO"
+    let allow_store = name == "GEORADIUS" || name == "GEORADIUSBYMEMBER"
+    let min_args: u64 = if by_member { 5 } else { 6 }
+    if arguments.len() < min_args { return wrong_arity(lower_ascii(arguments[0])) }
+    let radius_idx: u64 = if by_member { 3 } else { 4 }
+    let radius = parse_redis_f64(arguments[radius_idx], false)?
+    if radius < 0.0 {
+        return error_outcome("ERR radius cannot be negative")
+    }
+    let .Some(unit_meters) = parse_geo_unit(arguments[radius_idx + 1]) else {
+        return error_outcome("ERR unsupported unit provided. please use M, KM, FT, MI")
+    }
+    let opts = match parse_geo_trailing_options(arguments, radius_idx + 2, allow_store) {
+        .Ok(parsed) => parsed,
+        .Err(message) => return error_outcome(message),
+    }
+    let (center_lon, center_lat): (f64, f64) = if by_member {
+        let score_opt = zset_score(mut store, database, arguments[1], arguments[2])?
+        let .Some(score) = score_opt else {
+            if !ensure_live(mut store, database, arguments[1]) {
+                let store_dest: Option<Vec<u8>> = match opts.store_dist_key {
+                    .Some(dest) => .Some(dest.clone()),
+                    .None => match opts.store_key {
+                        .Some(dest) => .Some(dest.clone()),
+                        .None => .None,
+                    },
+                }
+                if store_dest is .Some(dest) {
+                    let empty: Map<Vec<u8>, f64> = Map.new()
+                    let _ = store_zset_map(mut store, database, dest, move empty)
+                    return integer_outcome(0)
+                }
+                return CommandOutcome.keep_open(.Array([]))
+            }
+            return error_outcome("ERR could not decode requested zset member")
+        }
+        geo_decode_wgs84(score.to_u64())
+    } else {
+        let lon = parse_redis_f64(arguments[2], false)?
+        let lat = parse_redis_f64(arguments[3], false)?
+        if !geo_coords_valid(lon, lat) {
+            return error_outcome("ERR invalid longitude,latitude pair")
+        }
+        (lon, lat)
+    }
+    execute_geo_query(
+        mut store, database, arguments[1], center_lon, center_lat,
+        .Circle { radius_meters: radius * unit_meters }, unit_meters, opts, .None, arguments,
+    )?
+}
+
+priv fn handle_geosearch(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let is_store = name == "GEOSEARCHSTORE"
+    let min_args: u64 = if is_store { 5 } else { 4 }
+    if arguments.len() < min_args { return wrong_arity(lower_ascii(arguments[0])) }
+    let source_key = if is_store { arguments[2] } else { arguments[1] }
+    let idx: u64 = if is_store { 3 } else { 2 }
+    let from_member: Option<Vec<u8>> = .None
+    let from_lonlat: Option<(f64, f64)> = .None
+    let shape: Option<GeoShape> = .None
+    let unit_meters: f64 = 1.0
+    let opts = GeoQueryOptions {}
+    let store_dist = false
+    while idx < arguments.len() {
+        let token = upper_ascii(arguments[idx])
+        if token == "FROMMEMBER" && idx + 1 < arguments.len() {
+            if from_member is .Some(_) || from_lonlat is .Some(_) {
+                fail Error.SyntaxError
+            }
+            from_member = .Some(arguments[idx + 1].clone())
+            idx += 2
+        } else if token == "FROMLONLAT" && idx + 2 < arguments.len() {
+            if from_member is .Some(_) || from_lonlat is .Some(_) {
+                fail Error.SyntaxError
+            }
+            let lon = parse_redis_f64(arguments[idx + 1], false)?
+            let lat = parse_redis_f64(arguments[idx + 2], false)?
+            if !geo_coords_valid(lon, lat) {
+                return error_outcome("ERR invalid longitude,latitude pair")
+            }
+            from_lonlat = .Some((lon, lat))
+            idx += 3
+        } else if token == "BYRADIUS" && idx + 2 < arguments.len() {
+            if shape is .Some(_) {
+                fail Error.SyntaxError
+            }
+            let radius = parse_redis_f64(arguments[idx + 1], false)?
+            if radius < 0.0 { return error_outcome("ERR radius cannot be negative") }
+            let .Some(unit) = parse_geo_unit(arguments[idx + 2]) else {
+                return error_outcome("ERR unsupported unit provided. please use M, KM, FT, MI")
+            }
+            unit_meters = unit
+            shape = .Some(.Circle { radius_meters: radius * unit })
+            idx += 3
+        } else if token == "BYBOX" && idx + 3 < arguments.len() {
+            if shape is .Some(_) {
+                fail Error.SyntaxError
+            }
+            let width = parse_redis_f64(arguments[idx + 1], false)?
+            let height = parse_redis_f64(arguments[idx + 2], false)?
+            if width < 0.0 || height < 0.0 { return error_outcome("ERR height or width cannot be negative") }
+            let .Some(unit) = parse_geo_unit(arguments[idx + 3]) else {
+                return error_outcome("ERR unsupported unit provided. please use M, KM, FT, MI")
+            }
+            unit_meters = unit
+            shape = .Some(.Box { width_meters: width * unit, height_meters: height * unit })
+            idx += 4
+        } else if token == "ASC" {
+            opts.sort_asc = true
+            opts.sort_desc = false
+            idx += 1
+        } else if token == "DESC" {
+            opts.sort_desc = true
+            opts.sort_asc = false
+            idx += 1
+        } else if token == "COUNT" && idx + 1 < arguments.len() {
+            let raw = parse_redis_i64(arguments[idx + 1])?
+            if raw <= 0 { return error_outcome("ERR COUNT must be > 0") }
+            opts.count = .Some(raw.to_u64())
+            idx += 2
+            if idx < arguments.len() && upper_ascii(arguments[idx]) == "ANY" {
+                opts.any = true
+                idx += 1
+            }
+        } else if token == "ANY" {
+            return error_outcome("ERR ANY option requires COUNT option")
+        } else if !is_store && token == "WITHCOORD" {
+            opts.with_coord = true
+            idx += 1
+        } else if !is_store && token == "WITHDIST" {
+            opts.with_dist = true
+            idx += 1
+        } else if !is_store && token == "WITHHASH" {
+            opts.with_hash = true
+            idx += 1
+        } else if is_store && token == "STOREDIST" {
+            store_dist = true
+            idx += 1
+        } else {
+            fail Error.SyntaxError
+        }
+    }
+    let .Some(resolved_shape) = shape else {
+        return error_outcome("ERR exactly one of BYRADIUS and BYBOX must be specified")
+    }
+    let (center_lon, center_lat): (f64, f64) = match move from_lonlat {
+        .Some(coords) => coords,
+        .None => match move from_member {
+            .Some(member) => {
+                let score_opt = zset_score(mut store, database, source_key, member)?
+                let .Some(score) = score_opt else {
+                    if !ensure_live(mut store, database, source_key) {
+                        if is_store {
+                            let empty: Map<Vec<u8>, f64> = Map.new()
+                            let _ = store_zset_map(mut store, database, arguments[1], move empty)
+                            return integer_outcome(0)
+                        }
+                        return CommandOutcome.keep_open(.Array([]))
+                    }
+                    return error_outcome("ERR could not decode requested zset member")
+                }
+                geo_decode_wgs84(score.to_u64())
+            },
+            .None => return error_outcome("ERR exactly one of FROMMEMBER or FROMLONLAT can be specified"),
+        },
+    }
+    let store_override: Option<(Vec<u8>, bool)> = if is_store {
+        .Some((arguments[1].clone(), store_dist))
+    } else {
+        .None
+    }
+    execute_geo_query(
+        mut store, database, source_key, center_lon, center_lat,
+        resolved_shape, unit_meters, opts, store_override, arguments,
+    )?
+}
+
+// ---------------------------------------------------------------------------
+// HyperLogLog Commands
+// ---------------------------------------------------------------------------
+
+/// Dispatches `PFADD`, `PFCOUNT`, `PFMERGE`, `PFDEBUG`, and `PFSELFTEST`.
+pub fn handle_hll(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "PFADD" => {
+            if argument_count < 2 { return wrong_arity("pfadd") }
+            let changed = hll_add(mut store, database, arguments[1], arguments[2..argument_count])?
+            if changed > 0 { record_mutation(database, arguments) }
+            integer_outcome(changed)
+        },
+        "PFCOUNT" => {
+            if argument_count < 2 { return wrong_arity("pfcount") }
+            integer_outcome(hll_count(mut store, database, arguments[1..argument_count])?)
+        },
+        "PFMERGE" => {
+            if argument_count < 2 { return wrong_arity("pfmerge") }
+            hll_merge(mut store, database, arguments[1], arguments[2..argument_count])?
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
+        "PFSELFTEST" => ok_outcome(),
+        "PFDEBUG" => {
+            if argument_count < 3 { return wrong_arity("pfdebug") }
+            match upper_ascii(arguments[1]) {
+                "GETREG" => {
+                    let .Some(bytes) = get_string(mut store, database, arguments[2])? else {
+                        return error_outcome("ERR The specified key does not exist")
+                    }
+                    let regs = hll_decode_registers(bytes)?
+                    let replies: Vec<Reply> = [Reply.Integer(reg.to_i64()) for reg in regs]
+                    CommandOutcome.keep_open(.Array(move replies))
+                },
+                "ENCODING" => {
+                    let .Some(bytes) = get_string(mut store, database, arguments[2])? else {
+                        return error_outcome("ERR The specified key does not exist")
+                    }
+                    let encoding = hll_validate_header(bytes)?
+                    let label = if encoding == 1 { "sparse" } else { "dense" }
+                    CommandOutcome.keep_open(.SimpleString(label))
+                },
+                "TODENSE" => {
+                    integer_outcome(hll_to_dense(mut store, database, arguments[2])?)
+                },
+                _ => ok_outcome(),
+            }
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}

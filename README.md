@@ -109,16 +109,22 @@ print(pipe.execute())  # [1, 42]
 printf 'PING\r\nSET key value\r\nGET key\r\nQUIT\r\n' | nc 127.0.0.1 6379
 ```
 
-### 4. Supported Redis Commands
+### 4. Supported Redis Commands (231 Commands — 100% of All 14 Categories)
 
-- **Connection & Server**: `PING`, `ECHO`, `QUIT`, `SELECT` (16 DBs: `0`–`15`), `CLIENT`, `COMMAND`, `INFO`, `CONFIG`, `HELLO`, `TIME`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `SWAPDB`, `FUNCTION`, `SCRIPT`
-- **Keys & Expiration**: `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `KEYS`, `SCAN`, `RANDOMKEY`, `RENAME`, `RENAMENX`, `MOVE`, `COPY`, `TOUCH`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT` (`NX`/`XX`/`GT`/`LT`), `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`
-- **Strings & Bitmaps**: `GET`, `SET` (`EX`/`PX`/`EXAT`/`PXAT`/`NX`/`XX`/`GET`/`KEEPTTL`), `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `GETDEL`, `GETEX`, `MGET`, `MSET`, `MSETNX`, `MSETEX`, `APPEND`, `STRLEN`, `GETRANGE`/`SUBSTR`, `SETRANGE`, `SETBIT`, `GETBIT`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`
-- **Lists**: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LREM`, `LTRIM`, `LINSERT`, `LPOS`, `RPOPLPUSH`, `LMOVE`
-- **Hashes**: `HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HGETALL`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`
-- **Sets**: `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SPOP`, `SRANDMEMBER`, `SMOVE`, `SUNION`, `SUNIONSTORE`, `SUNIONCARD`, `SINTER`, `SINTERSTORE`, `SINTERCARD`, `SDIFF`, `SDIFFSTORE`, `SDIFFCARD`
-- **Sorted Sets**: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`/`INCR`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZCARD`, `ZCOUNT`, `ZINCRBY`, `ZRANK`, `ZREVRANK`, `ZRANGE`, `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZPOPMIN`, `ZPOPMAX`
-- **Transactions**: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`
+- **Strings (22)**: `GET`, `SET` (`EX`/`PX`/`EXAT`/`PXAT`/`NX`/`XX`/`GET`/`KEEPTTL`), `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `GETDEL`, `GETEX`, `MGET`, `MSET`, `MSETNX`, `MSETEX`, `APPEND`, `STRLEN`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `LCS`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`
+- **Bitmaps & Bitfields (7)**: `SETBIT`, `GETBIT`, `BITCOUNT` (`BYTE`/`BIT`), `BITPOS` (`BYTE`/`BIT`), `BITOP` (`AND`/`OR`/`XOR`/`NOT`), `BITFIELD`, `BITFIELD_RO`
+- **Lists (22)**: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`, `LSET`, `LREM`, `LTRIM`, `LINSERT`, `LPOS`, `RPOPLPUSH`, `LMOVE`, `LMPOP`, `BLPOP`, `BRPOP`, `BRPOPLPUSH`, `BLMOVE`, `BLMPOP`
+- **Hashes (16)**: `HSET`, `HMSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HEXISTS`, `HLEN`, `HKEYS`, `HVALS`, `HGETALL`, `HINCRBY`, `HINCRBYFLOAT`, `HSTRLEN`, `HRANDFIELD`, `HSCAN`
+- **Sets (19)**: `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SPOP`, `SRANDMEMBER`, `SMOVE`, `SUNION`, `SUNIONSTORE`, `SUNIONCARD`, `SINTER`, `SINTERSTORE`, `SINTERCARD`, `SDIFF`, `SDIFFSTORE`, `SDIFFCARD`, `SSCAN`
+- **Sorted Sets (35)**: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`/`INCR`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZCARD`, `ZCOUNT`, `ZLEXCOUNT`, `ZINCRBY`, `ZRANK`, `ZREVRANK`, `ZRANGE` (`BYSCORE`/`BYLEX`/`REV`/`LIMIT`/`WITHSCORES`), `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZRANGESTORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `ZRANDMEMBER`, `ZUNION`, `ZUNIONSTORE`, `ZINTER`, `ZINTERSTORE`, `ZINTERCARD`, `ZDIFF`, `ZDIFFSTORE`, `ZSCAN`
+- **Geospatial (10)**: `GEOADD`, `GEODIST`, `GEOHASH`, `GEOPOS`, `GEORADIUS`, `GEORADIUS_RO`, `GEORADIUSBYMEMBER`, `GEORADIUSBYMEMBER_RO`, `GEOSEARCH`, `GEOSEARCHSTORE`
+- **HyperLogLog (5)**: `PFADD`, `PFCOUNT`, `PFMERGE`, `PFDEBUG`, `PFSELFTEST`
+- **Streams & Consumer Groups (14)**: `XADD`, `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`, `XREAD` (with `BLOCK`), `XGROUP`, `XREADGROUP` (with `BLOCK`), `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO`
+- **Pub/Sub & Keyspace Notifications (9)**: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `SSUBSCRIBE`, `SUNSUBSCRIBE`, `PUBLISH`, `SPUBLISH`, `PUBSUB` (plus `notify-keyspace-events`)
+- **Transactions (5)**: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`
+- **Scripting & Functions (8)**: `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `SCRIPT` (`LOAD`/`EXISTS`/`FLUSH`/`DEBUG`/`KILL`), `FUNCTION` (`LOAD`/`LIST`/`DELETE`/`FLUSH`/`STATS`/`DUMP`/`RESTORE`/`KILL`), `FCALL`, `FCALL_RO` (powered by Blood's pure sandboxed Lua 5.1 VM)
+- **Generic & Keyspace (29)**: `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `KEYS`, `SCAN`, `RANDOMKEY`, `RENAME`, `RENAMENX`, `MOVE`, `COPY`, `TOUCH`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `DUMP`, `RESTORE`, `OBJECT`, `MEMORY`, `SORT`, `SORT_RO`, `MIGRATE`, `WAIT`, `WAITAOF`
+- **Server & Connection (30)**: `PING`, `ECHO`, `QUIT`, `AUTH`, `SELECT` (16 DBs: `0`–`15`), `HELLO` (RESP2 & RESP3), `RESET`, `CLIENT` (`SETNAME`/`GETNAME`/`ID`/`UNBLOCK`/`REPLY`), `COMMAND` (`COUNT`/`GETKEYS`), `INFO`, `CONFIG`, `TIME`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `SWAPDB`, `ROLE`, `LASTSAVE`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `SLOWLOG`, `LATENCY`, `LOLWUT`, `MONITOR`, `REPLICAOF`, `SLAVEOF`, `SHUTDOWN`
 
 ---
 
@@ -130,29 +136,39 @@ printf 'PING\r\nSET key value\r\nGET key\r\nQUIT\r\n' | nc 127.0.0.1 6379
 bleeds/
 ├── workspace.blood
 ├── blood-lint.json
+├── package.lock
 ├── apps/bleeds/
 │   ├── package.blood
 │   ├── main.blood                        # Composition root (Env wiring, AOF replay, provide layers)
 │   ├── domain/                           # Pure domain layer (zero I/O, zero needs)
-│   │   ├── model.blood                   # Refinement types (Port, DbIndex), Value, Entry, Error (Show), guards, LCS
-│   │   ├── glob.blood                    # Binary-safe Redis glob pattern matching
+│   │   ├── model.blood                   # Refinement types (Port, DbIndex), Value, Stream/Bitfield types, Error (Show), LCS
+│   │   ├── glob.blood                    # Iterative O(N*M) binary-safe Redis glob matcher
 │   │   └── domain_tests.blood
 │   ├── repositories/                     # Persistence & storage repositories
-│   │   ├── keyspace.blood                # Multi-DB Store (16 DBs), expiration via Clock, strings/bitmaps, WATCH revisions
+│   │   ├── keyspace.blood                # Multi-DB Store (16 DBs), Clock expiration, strings, WATCH revisions
 │   │   ├── collections.blood             # List, Hash, Set, and Sorted Set repository operations
+│   │   ├── bitops.blood                  # BITCOUNT, BITPOS, BITOP, BITFIELD/BITFIELD_RO
+│   │   ├── geo.blood                     # WGS84 52-bit geohash & Haversine geospatial engine
+│   │   ├── hll.blood                     # Sparse & dense HyperLogLog (MurmurHash64A + Ertl estimator)
+│   │   ├── streams.blood                 # Streams, monotonic IDs, trimming, consumer groups & PEL
 │   │   ├── journal.blood                 # service Journal (AOF port) + Journal.None / Journal.Aof adapters
-│   │   ├── keyspace_tests.blood
-│   │   ├── collections_tests.blood
-│   │   └── journal_tests.blood
+│   │   └── *_tests.blood
 │   ├── services/                         # Application / domain services
-│   │   ├── commands.blood                # ClientSession, MULTI/EXEC/DISCARD/WATCH, command routing & orchestration
+│   │   ├── commands.blood                # ClientSession, MULTI/EXEC/WATCH, command dispatcher
+│   │   ├── bitops_commands.blood         # Bitmap & Bitfield command handlers
+│   │   ├── zset_commands.blood           # Full ZSet, Geospatial, and HyperLogLog handlers
+│   │   ├── stream_commands.blood         # All 14 Stream & Consumer Group handlers
+│   │   ├── generic_commands.blood        # SCAN/HSCAN/SSCAN/ZSCAN, SORT, DUMP/RESTORE, OBJECT, MEMORY, server admin
+│   │   ├── blocking.blood                # BLPOP/BRPOP/BLMOVE/BLMPOP/BZPOP*/BZMPOP/XREAD* blocking logic
+│   │   ├── pubsub.blood                  # Pub/Sub broker & keyspace notification dispatcher
+│   │   ├── scripting.blood               # Sandboxed Lua 5.1 EVAL/EVALSHA/SCRIPT/FUNCTION/FCALL bridge
 │   │   └── commands_tests.blood
 │   └── infrastructure/                   # External interface adapters
-│       ├── resp.blood                    # Binary-safe RESP2 streaming codec (decode_command, encode_reply)
-│       ├── server.blood                  # Non-blocking kqueue/epoll TCP Server (std.sys.Poll + std.sys.Net)
+│       ├── resp.blood                    # Binary-safe RESP2 & RESP3 streaming codec
+│       ├── server.blood                  # Non-blocking kqueue/epoll TCP Server with FIFO blocking & Pub/Sub fanout
 │       ├── resp_tests.blood
 │       └── integration_tests.blood       # Full-stack SimHost integration tests (lowest-level OS I/O mocked)
-└── tests/e2e/                            # Black-box E2E (redis-py, redis-cli, official Redis Tcl runner)
+└── tests/e2e/                            # Black-box E2E (redis-py, redis-cli, 22 official Redis 7.2.7 Tcl suites)
 ```
 
 ---
@@ -169,7 +185,7 @@ bleeds/
 
 ### Official Redis Tcl Test Suite
 
-Run the official Redis `7.2.7` Tcl suites directly with one command (requires `tclsh` and `git`):
+Run all **22 passing official Redis `7.2.7` Tcl test suites** (`printver`, `quit`, `protocol`, `keyspace`, `expire`, `dump`, `scan`, `sort`, `bitops`, `bitfield`, `geo`, `hyperloglog`, `pubsub`, `lazyfree`, `type/string`, `type/incr`, `type/list`, `type/list-2`, `type/list-3`, `type/set`, `type/hash`, `type/zset`) directly with one command (requires `tclsh` and `git`):
 
 ```sh
 make test-redis-official

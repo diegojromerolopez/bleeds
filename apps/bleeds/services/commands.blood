@@ -9,11 +9,24 @@ pub struct WatchedKey {
     pub flush_epoch: u64
 }
 
-/// Per-client session state (selected database, client metadata, WATCH list, and MULTI/EXEC queue).
+/// Client reply suppression mode controlled by `CLIENT REPLY ON|OFF|SKIP`.
+@derive(Copy, Eq, Show)
+pub enum ReplyMode {
+    On
+    Off
+    Skip
+}
+
+/// Per-client session state (selected database, protocol version, auth, metadata, WATCH, MULTI/EXEC).
 pub struct ClientSession {
+    pub client_id: i32
     pub selected_database: DbIndex
     pub client_name: str
+    pub protocol_version: u8
+    pub authenticated: bool
+    pub reply_mode: ReplyMode
     pub in_transaction: bool
+    pub executing_multi: bool
     pub transaction_dirty: bool
     pub queued_commands: Vec<Command>
     pub watched_keys: Vec<WatchedKey>
@@ -21,40 +34,45 @@ pub struct ClientSession {
 
 pub fn ClientSession.new() -> ClientSession {
     ClientSession {
+        client_id: 0,
         selected_database: 0,
         client_name: "",
+        protocol_version: 2,
+        authenticated: false,
+        reply_mode: .On,
         in_transaction: false,
+        executing_multi: false,
         transaction_dirty: false,
         queued_commands: [],
         watched_keys: [],
     }
 }
 
-priv fn upper_ascii(bytes: [u8]) -> str {
+pub fn upper_ascii(bytes: [u8]) -> str {
     std.text.ascii_upper_str(std.text.from_utf8_lossy(bytes))
 }
 
-priv fn lower_ascii(bytes: [u8]) -> str {
+pub fn lower_ascii(bytes: [u8]) -> str {
     std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes))
 }
 
-priv fn wrong_arity(command_lower: str) -> CommandOutcome {
+pub fn wrong_arity(command_lower: str) -> CommandOutcome {
     CommandOutcome.keep_open(.Error("ERR wrong number of arguments for '$command_lower' command"))
 }
 
-priv fn error_outcome(message: str) -> CommandOutcome {
+pub fn error_outcome(message: str) -> CommandOutcome {
     CommandOutcome.keep_open(.Error(message.clone()))
 }
 
-priv fn ok_outcome() -> CommandOutcome {
+pub fn ok_outcome() -> CommandOutcome {
     CommandOutcome.keep_open(.SimpleString("OK"))
 }
 
-priv fn integer_outcome(value: i64) -> CommandOutcome {
+pub fn integer_outcome(value: i64) -> CommandOutcome {
     CommandOutcome.keep_open(.Integer(value))
 }
 
-priv fn bytes_array_reply(items: [Vec<u8>]) -> Reply {
+pub fn bytes_array_reply(items: [Vec<u8>]) -> Reply {
     .Array([Reply.BulkBytes(item.clone()) for item in items])
 }
 
@@ -86,13 +104,29 @@ priv fn compute_expire_deadline_ms(now_ms: i64, unit: str, raw: i64) -> Option<i
     }
 }
 
-priv fn record_mutation(database: DbIndex, arguments: [Vec<u8>]) needs { Journal } {
+pub fn record_mutation(database: DbIndex, arguments: [Vec<u8>]) needs { Journal } {
     if arguments.len() > 0 {
         Journal.record(database, arguments) ?? ()
     }
 }
 
-/// Top-level command entry point supporting `MULTI`/`EXEC`/`DISCARD`/`WATCH` and immediate execution.
+/// Applies `CLIENT REPLY OFF|SKIP` suppression to `outcome` (preserving Pub/Sub push notifications).
+priv fn apply_reply_mode(mut session: ClientSession, move outcome: CommandOutcome) -> CommandOutcome {
+    match session.reply_mode {
+        .On => outcome,
+        .Off => {
+            outcome.reply = .NoReply
+            outcome
+        },
+        .Skip => {
+            session.reply_mode = .On
+            outcome.reply = .NoReply
+            outcome
+        },
+    }
+}
+
+/// Top-level command entry point supporting `MULTI`/`EXEC`/`DISCARD`/`WATCH`, Pub/Sub mode, and execution.
 pub fn dispatch_command(
     mut store: Store,
     mut session: ClientSession,
@@ -102,6 +136,58 @@ pub fn dispatch_command(
         return error_outcome("ERR empty command")
     }
     let name = upper_ascii(command.arguments[0])
+    // Intercept CLIENT REPLY ON|OFF|SKIP immediately (never emits reply for OFF/SKIP).
+    if !session.in_transaction && name == "CLIENT" && command.arguments.len() == 3
+        && upper_ascii(command.arguments[1]) == "REPLY"
+    {
+        let mode = upper_ascii(command.arguments[2])
+        if mode == "ON" {
+            session.reply_mode = .On
+            return ok_outcome()
+        } else if mode == "OFF" {
+            session.reply_mode = .Off
+            return CommandOutcome.keep_open(.NoReply)
+        } else if mode == "SKIP" {
+            session.reply_mode = .Skip
+            return CommandOutcome.keep_open(.NoReply)
+        } else {
+            return apply_reply_mode(mut session, error_outcome("ERR syntax error"))
+        }
+    }
+    // RESP2 Pub/Sub mode restricts allowed commands and formats PING as ["pong", msg].
+    if !session.in_transaction && session.protocol_version < 3 && pubsub_client_total(store, session.client_id) > 0 {
+        match name {
+            "SUBSCRIBE" | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE"
+            | "SSUBSCRIBE" | "SUNSUBSCRIBE" | "QUIT" | "RESET" => (),
+            "PING" => {
+                if command.arguments.len() > 2 {
+                    return apply_reply_mode(mut session, wrong_arity("ping"))
+                }
+                let payload = if command.arguments.len() == 2 { command.arguments[1].clone() } else { b"" }
+                return apply_reply_mode(
+                    mut session,
+                    CommandOutcome.keep_open(.Array([.BulkString("pong"), .BulkBytes(move payload)])),
+                )
+            },
+            _ => {
+                let lower = lower_ascii(command.arguments[0])
+                return apply_reply_mode(
+                    mut session,
+                    error_outcome("ERR Can't execute '$lower': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"),
+                )
+            },
+        }
+    }
+    let raw_outcome = dispatch_inner(mut store, mut session, name, move command)
+    apply_reply_mode(mut session, move raw_outcome)
+}
+
+priv fn dispatch_inner(
+    mut store: Store,
+    mut session: ClientSession,
+    name: str,
+    move command: Command,
+) -> CommandOutcome needs { std.sys.Clock, Journal } {
     if name == "MULTI" {
         if command.arguments.len() != 1 { return wrong_arity("multi") }
         if session.in_transaction { return error_outcome("ERR MULTI calls can not be nested") }
@@ -160,11 +246,19 @@ pub fn dispatch_command(
                 return CommandOutcome.keep_open(.NullArray)
             }
         }
+        session.executing_multi = true
         let replies: Vec<Reply> = Vec.with_capacity(queued.len())
         for queued_command in move queued {
             let outcome = execute_single_command(mut store, mut session, queued_command.arguments)
-            replies.push(move outcome.reply)
+            if outcome.extra_replies.len() > 0 {
+                for extra in move outcome.extra_replies {
+                    replies.push(move extra)
+                }
+            } else {
+                replies.push(move outcome.reply)
+            }
         }
+        session.executing_multi = false
         return CommandOutcome.keep_open(.Array(move replies))
     }
     if session.in_transaction {
@@ -194,29 +288,50 @@ priv fn is_known_command(name: str) -> bool {
     match name {
         "PING" | "ECHO" | "QUIT" | "SELECT" | "CLIENT" | "COMMAND" | "INFO" | "CONFIG"
         | "FUNCTION" | "SCRIPT" | "HELLO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL"
-        | "SWAPDB" | "WATCH" | "UNWATCH"
+        | "SWAPDB" | "WATCH" | "UNWATCH" | "MULTI" | "EXEC" | "DISCARD"
+        | "AUTH" | "ROLE" | "LASTSAVE" | "SAVE" | "BGSAVE" | "BGREWRITEAOF"
+        | "LATENCY" | "SLOWLOG" | "LOLWUT" | "RESET" | "MONITOR" | "REPLICAOF"
+        | "SLAVEOF" | "SHUTDOWN"
         | "DEL" | "UNLINK" | "EXISTS" | "TYPE" | "KEYS" | "SCAN" | "RANDOMKEY" | "RENAME"
         | "RENAMENX" | "MOVE" | "COPY" | "TOUCH" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
         | "PEXPIREAT" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "PERSIST"
+        | "DUMP" | "RESTORE" | "OBJECT" | "MEMORY" | "SORT" | "SORT_RO"
+        | "MIGRATE" | "WAIT" | "WAITAOF"
         | "GET" | "SET" | "SETNX" | "SETEX" | "PSETEX" | "GETSET" | "GETDEL" | "GETEX"
         | "MGET" | "MSET" | "MSETNX" | "MSETEX" | "APPEND" | "STRLEN" | "GETRANGE" | "SUBSTR"
-        | "SETRANGE" | "SETBIT" | "GETBIT" | "LCS" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
+        | "SETRANGE" | "SETBIT" | "GETBIT" | "BITCOUNT" | "BITPOS" | "BITOP" | "BITFIELD"
+        | "BITFIELD_RO" | "LCS" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
         | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LLEN" | "LRANGE"
         | "LINDEX" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "LPOS" | "RPOPLPUSH" | "LMOVE"
+        | "LMPOP" | "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BLMOVE" | "BLMPOP"
+        | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP"
+        | "SUBSCRIBE" | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE"
+        | "SSUBSCRIBE" | "SUNSUBSCRIBE" | "PUBLISH" | "SPUBLISH" | "PUBSUB"
         | "HSET" | "HMSET" | "HSETNX" | "HGET" | "HMGET" | "HDEL" | "HEXISTS" | "HLEN"
         | "HKEYS" | "HVALS" | "HGETALL" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN"
+        | "HRANDFIELD" | "HSCAN"
         | "SADD" | "SREM" | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SCARD" | "SPOP"
         | "SRANDMEMBER" | "SMOVE" | "SUNION" | "SUNIONSTORE" | "SUNIONCARD" | "SINTER" | "SINTERSTORE"
-        | "SINTERCARD" | "SDIFF" | "SDIFFSTORE" | "SDIFFCARD"
+        | "SINTERCARD" | "SDIFF" | "SDIFFSTORE" | "SDIFFCARD" | "SSCAN"
         | "ZADD" | "ZREM" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZINCRBY"
         | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
         | "ZREVRANGEBYSCORE" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
-        | "ZPOPMIN" | "ZPOPMAX" => true,
+        | "ZPOPMIN" | "ZPOPMAX" | "ZSCAN"
+        | "ZLEXCOUNT" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZREMRANGEBYLEX"
+        | "ZRANGESTORE" | "ZRANDMEMBER" | "ZMPOP"
+        | "ZUNION" | "ZUNIONSTORE" | "ZINTER" | "ZINTERSTORE" | "ZINTERCARD"
+        | "ZDIFF" | "ZDIFFSTORE"
+        | "GEOADD" | "GEODIST" | "GEOHASH" | "GEOPOS" | "GEORADIUS" | "GEORADIUS_RO"
+        | "GEORADIUSBYMEMBER" | "GEORADIUSBYMEMBER_RO" | "GEOSEARCH" | "GEOSEARCHSTORE"
+        | "PFADD" | "PFCOUNT" | "PFMERGE" | "PFDEBUG" | "PFSELFTEST"
+        | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XREAD"
+        | "XGROUP" | "XREADGROUP" | "XACK" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "XINFO"
+        | "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => true,
         _ => false,
     }
 }
 
-priv fn execute_single_command(
+pub fn execute_single_command(
     mut store: Store,
     mut session: ClientSession,
     arguments: [Vec<u8>],
@@ -225,14 +340,41 @@ priv fn execute_single_command(
         return error_outcome("ERR empty command")
     }
     let name = upper_ascii(arguments[0])
+    let lower_name = lower_ascii(arguments[0])
+    if store.command_calls.index_of_opt(lower_name) is .Some(stat_idx) {
+        store.command_calls.with_value_mut(stat_idx) { mut count => count += 1 }
+    } else {
+        store.command_calls.insert(lower_name, 1)
+    }
     try {
         match name {
             "PING" | "ECHO" | "QUIT" | "SELECT" | "CLIENT" | "COMMAND" | "INFO" | "CONFIG"
-            | "FUNCTION" | "SCRIPT" | "HELLO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL"
+            | "HELLO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL"
             | "SWAPDB" | "WATCH" | "UNWATCH" => {
                 handle_server(mut store, mut session, name, arguments)
             },
-            "DEL" | "UNLINK" | "EXISTS" | "TYPE" | "KEYS" | "SCAN" | "RANDOMKEY" | "RENAME"
+            "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "SCRIPT" | "FUNCTION"
+            | "FCALL" | "FCALL_RO" => {
+                handle_scripting(mut store, mut session, name, arguments)?
+            },
+            "AUTH" | "ROLE" | "LASTSAVE" | "SAVE" | "BGSAVE" | "BGREWRITEAOF"
+            | "LATENCY" | "SLOWLOG" | "LOLWUT" | "RESET" | "MONITOR" | "REPLICAOF"
+            | "SLAVEOF" | "SHUTDOWN" => {
+                handle_server_extended(mut store, mut session, name, arguments)
+            },
+            "SCAN" => handle_scan(mut store, session.selected_database, arguments)?,
+            "HSCAN" | "SSCAN" | "ZSCAN" => {
+                handle_collection_scan(mut store, session.selected_database, name, arguments)?
+            },
+            "HRANDFIELD" => handle_hrandfield(mut store, session, arguments)?,
+            "SORT" | "SORT_RO" => handle_sort(mut store, session.selected_database, name, arguments)?,
+            "DUMP" | "RESTORE" | "OBJECT" | "MEMORY" | "MIGRATE" | "WAIT" | "WAITAOF" => {
+                handle_generic_extended(mut store, session.selected_database, name, arguments)?
+            },
+            "BITCOUNT" | "BITPOS" | "BITOP" | "BITFIELD" | "BITFIELD_RO" => {
+                handle_bitops(mut store, session.selected_database, name, arguments)?
+            },
+            "DEL" | "UNLINK" | "EXISTS" | "TYPE" | "KEYS" | "RANDOMKEY" | "RENAME"
             | "RENAMENX" | "MOVE" | "COPY" | "TOUCH" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
             | "PEXPIREAT" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "PERSIST" => {
                 handle_keyspace(mut store, session.selected_database, name, arguments)?
@@ -246,6 +388,15 @@ priv fn execute_single_command(
             | "LINDEX" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "LPOS" | "RPOPLPUSH" | "LMOVE" => {
                 handle_list(mut store, session.selected_database, name, arguments)?
             },
+            "LMPOP" => handle_lmpop(mut store, session.selected_database, arguments)?,
+            "BLPOP" | "BRPOP" | "BRPOPLPUSH" | "BLMOVE" | "BLMPOP"
+            | "BZPOPMIN" | "BZPOPMAX" | "BZMPOP" => {
+                handle_blocking(mut store, session, name, arguments)?
+            },
+            "SUBSCRIBE" | "UNSUBSCRIBE" | "PSUBSCRIBE" | "PUNSUBSCRIBE"
+            | "SSUBSCRIBE" | "SUNSUBSCRIBE" | "PUBLISH" | "SPUBLISH" | "PUBSUB" => {
+                handle_pubsub(mut store, session, name, arguments)
+            },
             "HSET" | "HMSET" | "HSETNX" | "HGET" | "HMGET" | "HDEL" | "HEXISTS" | "HLEN"
             | "HKEYS" | "HVALS" | "HGETALL" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN" => {
                 handle_hash(mut store, session.selected_database, name, arguments)?
@@ -258,8 +409,23 @@ priv fn execute_single_command(
             "ZADD" | "ZREM" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZINCRBY"
             | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
             | "ZREVRANGEBYSCORE" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
-            | "ZPOPMIN" | "ZPOPMAX" => {
-                handle_zset(mut store, session.selected_database, name, arguments)?
+            | "ZPOPMIN" | "ZPOPMAX"
+            | "ZLEXCOUNT" | "ZRANGEBYLEX" | "ZREVRANGEBYLEX" | "ZREMRANGEBYLEX"
+            | "ZRANGESTORE" | "ZRANDMEMBER" | "ZMPOP"
+            | "ZUNION" | "ZUNIONSTORE" | "ZINTER" | "ZINTERSTORE" | "ZINTERCARD"
+            | "ZDIFF" | "ZDIFFSTORE" => {
+                handle_zset(mut store, session, name, arguments)?
+            },
+            "GEOADD" | "GEODIST" | "GEOHASH" | "GEOPOS" | "GEORADIUS" | "GEORADIUS_RO"
+            | "GEORADIUSBYMEMBER" | "GEORADIUSBYMEMBER_RO" | "GEOSEARCH" | "GEOSEARCHSTORE" => {
+                handle_geo(mut store, session.selected_database, name, arguments)?
+            },
+            "PFADD" | "PFCOUNT" | "PFMERGE" | "PFDEBUG" | "PFSELFTEST" => {
+                handle_hll(mut store, session.selected_database, name, arguments)?
+            },
+            "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XREAD"
+            | "XGROUP" | "XREADGROUP" | "XACK" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "XINFO" => {
+                handle_stream(mut store, session, name, arguments)?
             },
             _ => {
                 let lower = lower_ascii(arguments[0])
@@ -336,10 +502,20 @@ priv fn handle_server(
                 error => return error_outcome("$error"),
             }
             if first_database != second_database {
+                let first_keys = store.databases[first_database].entries.keys()
+                let second_keys = store.databases[second_database].entries.keys()
                 let first_entries = std.mem.take(mut store.databases[first_database].entries)
                 let second_entries = std.mem.take(mut store.databases[second_database].entries)
                 store.databases[first_database].entries = move second_entries
                 store.databases[second_database].entries = move first_entries
+                for key in first_keys {
+                    touch_revision(mut store, first_database, key)
+                    touch_revision(mut store, second_database, key)
+                }
+                for key in second_keys {
+                    touch_revision(mut store, first_database, key)
+                    touch_revision(mut store, second_database, key)
+                }
             }
             record_mutation(0, arguments)
             ok_outcome()
@@ -371,19 +547,68 @@ priv fn handle_server(
                         CommandOutcome.keep_open(.BulkString(session.client_name.clone()))
                     }
                 },
-                "ID" => integer_outcome(1),
+                "ID" => integer_outcome(session.client_id.to_i64()),
+                "UNBLOCK" => {
+                    if argument_count < 3 || argument_count > 4 { return wrong_arity("client|unblock") }
+                    let target_raw = parse_redis_i64(arguments[2]) catch {
+                        Error.NotInteger => return error_outcome("ERR value is not an integer or out of range"),
+                        error => return error_outcome("$error"),
+                    }
+                    let with_error = if argument_count == 4 {
+                        match upper_ascii(arguments[3]) {
+                            "TIMEOUT" => false,
+                            "ERROR" => true,
+                            _ => return error_outcome("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR"),
+                        }
+                    } else {
+                        false
+                    }
+                    let target_id = target_raw.to_i32()
+                    if store.blocked_client_ids.contains(target_id) {
+                        store.pending_unblocks.push(PendingUnblock { client_id: target_id, with_error: with_error })
+                        integer_outcome(1)
+                    } else {
+                        integer_outcome(0)
+                    }
+                },
                 _ => ok_outcome(),
             }
         },
         "COMMAND" => {
             if argument_count >= 2 && upper_ascii(arguments[1]) == "COUNT" {
-                integer_outcome(98)
+                integer_outcome(170)
+            } else if argument_count >= 3 && upper_ascii(arguments[1]) == "GETKEYS" {
+                handle_command_getkeys(arguments[2..argument_count])
             } else {
                 CommandOutcome.keep_open(.Array([]))
             }
         },
         "INFO" => {
-            let info = "# Server\r\nredis_version:7.2.0\r\nbleeds_version:0.1.0\r\n# Clients\r\nconnected_clients:1\r\n# Stats\r\nexpired_keys:${store.expired_keys}\r\nexpired_keys_active:${store.expired_keys_active}\r\n"
+            let connected = if store.connected_clients > 0 { store.connected_clients } else { 1 }
+            let blocked_count = store.blocked_client_ids.len()
+            let used_mem: u64 = 1_048_576
+            for db_idx in 0..DATABASE_COUNT {
+                let keys = store.databases[db_idx].entries.keys_view()
+                let vals = store.databases[db_idx].entries.values_view()
+                for k_idx in 0..keys.len() {
+                    used_mem += 64 + keys[k_idx].len()
+                    match vals[k_idx].value {
+                        .String(b) => used_mem += b.len(),
+                        .List(items) => used_mem += items.len() * 64,
+                        .Hash(fields) => used_mem += fields.len() * 96,
+                        .Set(members) => used_mem += members.len() * 64,
+                        .ZSet(scores) => used_mem += scores.len() * 96,
+                        .Stream(s) => used_mem += s.entries.len() * 128,
+                    }
+                }
+            }
+            let stats_section = ""
+            let stat_keys = store.command_calls.keys_view()
+            let stat_vals = store.command_calls.values_view()
+            for idx in 0..stat_keys.len() {
+                stats_section.push("cmdstat_${stat_keys[idx]}:calls=${stat_vals[idx]},usec=1,usec_per_call=1.00,rejected_calls=0,failed_calls=0\r\n")
+            }
+            let info = "# Server\r\nredis_version:7.2.7\r\nredis_git_sha1:00000000\r\nbleeds_version:0.1.0\r\n# Clients\r\nconnected_clients:${connected}\r\nblocked_clients:${blocked_count}\r\n# Memory\r\nused_memory:${used_mem}\r\n# Persistence\r\nrdb_changes_since_last_save:${store.dirty_changes}\r\n# Stats\r\nexpired_keys:${store.expired_keys}\r\nexpired_keys_active:${store.expired_keys_active}\r\nmigrate_cached_sockets:0\r\n# Lazyfree\r\nlazyfree_pending_objects:0\r\nlazyfreed_objects:${store.lazyfreed_objects}\r\n# Commandstats\r\n${stats_section}"
             CommandOutcome.keep_open(.BulkString(info))
         },
         "CONFIG" => {
@@ -393,6 +618,8 @@ priv fn handle_server(
                 "RESETSTAT" => {
                     store.expired_keys = 0
                     store.expired_keys_active = 0
+                    store.lazyfreed_objects = 0
+                    store.command_calls.clear()
                     ok_outcome()
                 },
                 "GET" => {
@@ -414,8 +641,16 @@ priv fn handle_server(
                     let index: u64 = 2
                     while index + 1 < argument_count {
                         let parameter = lower_ascii(arguments[index])
-                        let value = std.text.from_utf8_lossy(arguments[index + 1])
-                        store.config.insert(move parameter, move value)
+                        let raw_value = std.text.from_utf8_lossy(arguments[index + 1])
+                        let final_value = if parameter == "notify-keyspace-events" {
+                            match normalize_notify_flags(raw_value) {
+                                .Ok(canonical) => canonical,
+                                .Err(msg) => return error_outcome(msg),
+                            }
+                        } else {
+                            move raw_value
+                        }
+                        store.config.insert(move parameter, move final_value)
                         index += 2
                     }
                     ok_outcome()
@@ -423,21 +658,31 @@ priv fn handle_server(
                 _ => error_outcome("ERR unknown subcommand '$subcommand'"),
             }
         },
-        "FUNCTION" | "SCRIPT" | "WATCH" | "UNWATCH" => ok_outcome(),
+        "WATCH" | "UNWATCH" => ok_outcome(),
         "HELLO" => {
-            if argument_count >= 2 && upper_ascii(arguments[1]) != "2" {
-                return error_outcome("NOPROTO unsupported protocol version")
+            let target_proto: u8 = if argument_count >= 2 {
+                let raw = upper_ascii(arguments[1])
+                if raw == "2" {
+                    2
+                } else if raw == "3" {
+                    3
+                } else {
+                    return error_outcome("NOPROTO unsupported protocol version")
+                }
+            } else {
+                session.protocol_version
             }
-            let pairs: Vec<Reply> = [
-                .BulkString("server"), .BulkString("bleeds"),
-                .BulkString("version"), .BulkString("0.1.0"),
-                .BulkString("proto"), .Integer(2),
-                .BulkString("id"), .Integer(1),
-                .BulkString("mode"), .BulkString("standalone"),
-                .BulkString("role"), .BulkString("master"),
-                .BulkString("modules"), .Array([]),
+            session.protocol_version = target_proto
+            let pairs: Vec<(Reply, Reply)> = [
+                (.BulkString("server"), .BulkString("bleeds")),
+                (.BulkString("version"), .BulkString("7.2.7")),
+                (.BulkString("proto"), .Integer(target_proto.to_i64())),
+                (.BulkString("id"), .Integer(session.client_id.to_i64())),
+                (.BulkString("mode"), .BulkString("standalone")),
+                (.BulkString("role"), .BulkString("master")),
+                (.BulkString("modules"), .Array([])),
             ]
-            CommandOutcome.keep_open(.Array(move pairs))
+            CommandOutcome.keep_open(.Map(move pairs))
         },
         _ => error_outcome("ERR unknown command"),
     }
@@ -484,9 +729,36 @@ priv fn handle_keyspace(
 ) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
     let argument_count = arguments.len()
     match name {
-        "DEL" | "UNLINK" => {
+        "DEL" => {
             if argument_count < 2 { return wrong_arity("del") }
             let removed = delete_keys(mut store, database, arguments[1..argument_count])
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "UNLINK" => {
+            if argument_count < 2 { return wrong_arity("unlink") }
+            let removed: i64 = 0
+            for idx in 1..argument_count {
+                let k = arguments[idx]
+                if ensure_live(mut store, database, k) {
+                    if store.databases[database].entries.remove(k.clone()) is .Some(removed_entry) {
+                        touch_revision(mut store, database, k)
+                        notify_keyspace_event(mut store, database, 'g', "del", k)
+                        let is_async_worthy = match removed_entry.value {
+                            .List(items) => items.len() > 64,
+                            .Hash(fields) => fields.len() > 64,
+                            .Set(members) => members.len() > 64,
+                            .ZSet(scores) => scores.len() > 64,
+                            .Stream(s) => s.entries.len() > 64,
+                            .String(_) => false,
+                        }
+                        if is_async_worthy {
+                            store.lazyfreed_objects += 1
+                        }
+                        removed += 1
+                    }
+                }
+            }
             if removed > 0 { record_mutation(database, arguments) }
             integer_outcome(removed)
         },
@@ -502,28 +774,6 @@ priv fn handle_keyspace(
             if argument_count != 2 { return wrong_arity("keys") }
             let keys = matching_keys(mut store, database, arguments[1])
             CommandOutcome.keep_open(bytes_array_reply(keys))
-        },
-        "SCAN" => {
-            if argument_count < 2 { return wrong_arity("scan") }
-            let _ = parse_redis_i64(arguments[1])?
-            let pattern: Vec<u8> = b"*"
-            let index: u64 = 2
-            while index < argument_count {
-                let option = upper_ascii(arguments[index])
-                if option == "MATCH" && index + 1 < argument_count {
-                    pattern = arguments[index + 1].clone()
-                    index += 2
-                } else if option == "COUNT" && index + 1 < argument_count {
-                    let _ = parse_redis_i64(arguments[index + 1])?
-                    index += 2
-                } else if option == "TYPE" && index + 1 < argument_count {
-                    index += 2
-                } else {
-                    fail Error.SyntaxError
-                }
-            }
-            let keys = matching_keys(mut store, database, pattern)
-            CommandOutcome.keep_open(.Array([.BulkString("0"), bytes_array_reply(keys)]))
         },
         "RANDOMKEY" => {
             if argument_count != 1 { return wrong_arity("randomkey") }
@@ -603,6 +853,7 @@ priv fn handle_keyspace(
             }
             let applied = set_expire_at(mut store, database, arguments[1], deadline_ms, condition)
             if applied {
+                notify_keyspace_event(mut store, database, 'g', "expire", arguments[1])
                 let absolute_arguments: Vec<Vec<u8>> = [b"PEXPIREAT", arguments[1].clone(), format_i64_bytes(deadline_ms)]
                 record_mutation(database, absolute_arguments)
             }
@@ -1052,7 +1303,7 @@ priv fn handle_string(
         },
         "INCRBYFLOAT" => {
             if argument_count != 3 { return wrong_arity("incrbyfloat") }
-            let delta = parse_redis_f64(arguments[2], false)?
+            let delta = parse_redis_f64(arguments[2], true)?
             let formatted = increment_by_float(mut store, database, arguments[1], delta)?
             record_mutation(database, arguments)
             CommandOutcome.keep_open(.BulkBytes(move formatted))
@@ -1078,7 +1329,11 @@ priv fn handle_list(
             let side = if name == "LPUSH" || name == "LPUSHX" { ListSide.Left } else { ListSide.Right }
             let push_options = ListPushOptions { side: side, only_if_exists: name == "LPUSHX" || name == "RPUSHX" }
             let new_len = list_push(mut store, database, arguments[1], arguments[2..argument_count], push_options)?
-            if new_len > 0 { record_mutation(database, arguments) }
+            if new_len > 0 {
+                let ev = if side is .Left { "lpush" } else { "rpush" }
+                notify_keyspace_event(mut store, database, 'l', ev, arguments[1])
+                record_mutation(database, arguments)
+            }
             integer_outcome(new_len)
         },
         "LPOP" | "RPOP" => {
@@ -1091,6 +1346,8 @@ priv fn handle_list(
                         if popped.len() == 0 {
                             CommandOutcome.keep_open(.NullBulk)
                         } else {
+                            let ev = if side is .Left { "lpop" } else { "rpop" }
+                            notify_keyspace_event(mut store, database, 'l', ev, arguments[1])
                             record_mutation(database, arguments)
                             CommandOutcome.keep_open(.BulkBytes(popped[0].clone()))
                         }
@@ -1258,6 +1515,7 @@ priv fn handle_hash(
                 index += 2
             }
             let added = hash_set(mut store, database, arguments[1], pairs, false)?
+            notify_keyspace_event(mut store, database, 'h', "hset", arguments[1])
             record_mutation(database, arguments)
             if name == "HMSET" { ok_outcome() } else { integer_outcome(added) }
         },
@@ -1323,12 +1581,13 @@ priv fn handle_hash(
             if argument_count != 4 { return wrong_arity("hincrby") }
             let delta = parse_redis_i64(arguments[3])?
             let updated = hash_incr_by(mut store, database, arguments[1], arguments[2], delta)?
+            notify_keyspace_event(mut store, database, 'h', "hincrby", arguments[1])
             record_mutation(database, arguments)
             integer_outcome(updated)
         },
         "HINCRBYFLOAT" => {
             if argument_count != 4 { return wrong_arity("hincrbyfloat") }
-            let delta = parse_redis_f64(arguments[3], false)?
+            let delta = parse_redis_f64(arguments[3], true)?
             let formatted = hash_incr_by_float(mut store, database, arguments[1], arguments[2], delta)?
             record_mutation(database, arguments)
             CommandOutcome.keep_open(.BulkBytes(move formatted))
@@ -1357,7 +1616,11 @@ priv fn handle_set(
             } else {
                 set_rem(mut store, database, arguments[1], members)?
             }
-            if changed > 0 { record_mutation(database, arguments) }
+            if changed > 0 {
+                let ev = if name == "SADD" { "sadd" } else { "srem" }
+                notify_keyspace_event(mut store, database, 's', ev, arguments[1])
+                record_mutation(database, arguments)
+            }
             integer_outcome(changed)
         },
         "SISMEMBER" => {
@@ -1517,332 +1780,3 @@ priv fn handle_set(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Sorted Set (ZSet) Commands
-// ---------------------------------------------------------------------------
-
-priv fn zset_replies(entries: [ScoredMember], with_scores: bool) -> Reply {
-    let replies: Vec<Reply> = []
-    for index in 0..entries.len() {
-        replies.push(.BulkBytes(entries[index].member.clone()))
-        if with_scores {
-            replies.push(.BulkBytes(format_redis_f64(entries[index].score)))
-        }
-    }
-    .Array(move replies)
-}
-
-priv fn resolve_zadd_condition(
-    only_nx: bool,
-    only_xx: bool,
-    only_gt: bool,
-    only_lt: bool,
-) -> Result<ZAddCondition, str> {
-    if only_nx && only_xx {
-        return .Err("ERR XX and NX options at the same time are not compatible")
-    }
-    if ((only_gt || only_lt) && only_nx) || (only_gt && only_lt) {
-        return .Err("ERR GT, LT, and/or NX options at the same time are not compatible")
-    }
-    if only_nx {
-        .Ok(.IfAbsent)
-    } else if only_xx && only_gt {
-        .Ok(.IfPresentAndGreater)
-    } else if only_xx && only_lt {
-        .Ok(.IfPresentAndLess)
-    } else if only_xx {
-        .Ok(.IfPresent)
-    } else if only_gt {
-        .Ok(.IfGreater)
-    } else if only_lt {
-        .Ok(.IfLess)
-    } else {
-        .Ok(.Always)
-    }
-}
-
-priv fn handle_zset(
-    mut store: Store,
-    database: DbIndex,
-    name: str,
-    arguments: [Vec<u8>],
-) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
-    let argument_count = arguments.len()
-    match name {
-        "ZADD" => {
-            if argument_count < 4 { return wrong_arity("zadd") }
-            let only_nx = false
-            let only_xx = false
-            let only_gt = false
-            let only_lt = false
-            let return_changed = false
-            let increment = false
-            let index: u64 = 2
-            while index < argument_count {
-                match upper_ascii(arguments[index]) {
-                    "NX" => { only_nx = true; index += 1 },
-                    "XX" => { only_xx = true; index += 1 },
-                    "GT" => { only_gt = true; index += 1 },
-                    "LT" => { only_lt = true; index += 1 },
-                    "CH" => { return_changed = true; index += 1 },
-                    "INCR" => { increment = true; index += 1 },
-                    _ => break,
-                }
-            }
-            let condition = match resolve_zadd_condition(only_nx, only_xx, only_gt, only_lt) {
-                .Ok(resolved) => resolved,
-                .Err(message) => return error_outcome(message),
-            }
-            let remaining = argument_count - index
-            if remaining == 0 || remaining % 2 != 0 { fail Error.SyntaxError }
-            if increment && remaining != 2 {
-                return error_outcome("ERR INCR option supports a single increment-element pair")
-            }
-            let items: Vec<ScoredMember> = []
-            while index + 1 < argument_count {
-                let score = parse_redis_f64(arguments[index], true)?
-                items.push(ScoredMember { member: arguments[index + 1].clone(), score: score })
-                index += 2
-            }
-            let options = ZAddOptions { condition: condition, return_changed: return_changed, increment: increment }
-            let (count, increment_score) = zset_add(mut store, database, arguments[1], items, options)?
-            record_mutation(database, arguments)
-            if increment {
-                match increment_score {
-                    .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
-                    .None => CommandOutcome.keep_open(.NullBulk),
-                }
-            } else {
-                integer_outcome(count)
-            }
-        },
-        "ZREM" => {
-            if argument_count < 3 { return wrong_arity("zrem") }
-            let removed = zset_rem(mut store, database, arguments[1], arguments[2..argument_count])?
-            if removed > 0 { record_mutation(database, arguments) }
-            integer_outcome(removed)
-        },
-        "ZSCORE" => {
-            if argument_count != 3 { return wrong_arity("zscore") }
-            match zset_score(mut store, database, arguments[1], arguments[2])? {
-                .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
-                .None => CommandOutcome.keep_open(.NullBulk),
-            }
-        },
-        "ZMSCORE" => {
-            if argument_count < 3 { return wrong_arity("zmscore") }
-            let replies: Vec<Reply> = []
-            for index in 2..argument_count {
-                match zset_score(mut store, database, arguments[1], arguments[index])? {
-                    .Some(score) => replies.push(.BulkBytes(format_redis_f64(score))),
-                    .None => replies.push(.NullBulk),
-                }
-            }
-            CommandOutcome.keep_open(.Array(move replies))
-        },
-        "ZCARD" => {
-            if argument_count != 2 { return wrong_arity("zcard") }
-            integer_outcome(zset_card(mut store, database, arguments[1])?)
-        },
-        "ZINCRBY" => {
-            if argument_count != 4 { return wrong_arity("zincrby") }
-            let delta = parse_redis_f64(arguments[2], true)?
-            let options = ZAddOptions { increment: true }
-            let (_, score_opt) = zset_add(
-                mut store,
-                database,
-                arguments[1],
-                [ScoredMember { member: arguments[3].clone(), score: delta }],
-                options,
-            )?
-            record_mutation(database, arguments)
-            match score_opt {
-                .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
-                .None => CommandOutcome.keep_open(.NullBulk),
-            }
-        },
-        "ZCOUNT" => {
-            if argument_count != 4 { return wrong_arity("zcount") }
-            let minimum = parse_score_bound(arguments[2])?
-            let maximum = parse_score_bound(arguments[3])?
-            let entries = zset_sorted_entries(mut store, database, arguments[1])?
-            let count: i64 = 0
-            for index in 0..entries.len() {
-                if score_in_bounds(entries[index].score, minimum, maximum) {
-                    count += 1
-                }
-            }
-            integer_outcome(count)
-        },
-        "ZRANK" | "ZREVRANK" => {
-            if argument_count < 3 || argument_count > 4 { return wrong_arity(lower_ascii(arguments[0])) }
-            let with_score = argument_count == 4 && upper_ascii(arguments[3]) == "WITHSCORE"
-            if argument_count == 4 && !with_score { fail Error.SyntaxError }
-            let entries = zset_sorted_entries(mut store, database, arguments[1])?
-            let total = entries.len()
-            for index in 0..total {
-                if entries[index].member.view_of().eq(arguments[2]) {
-                    let rank: i64 = if name == "ZRANK" { index.to_i64() } else { (total - 1 - index).to_i64() }
-                    if with_score {
-                        return CommandOutcome.keep_open(
-                            .Array([.Integer(rank), .BulkBytes(format_redis_f64(entries[index].score))]),
-                        )
-                    }
-                    return integer_outcome(rank)
-                }
-            }
-            CommandOutcome.keep_open(.NullBulk)
-        },
-        "ZRANGE" | "ZREVRANGE" => {
-            if argument_count < 4 { return wrong_arity(lower_ascii(arguments[0])) }
-            let reverse = name == "ZREVRANGE"
-            let by_score = false
-            let with_scores = false
-            let limit_offset: i64 = 0
-            let limit_count: i64 = -1
-            let has_limit = false
-            let option_index: u64 = 4
-            while option_index < argument_count {
-                let option = upper_ascii(arguments[option_index])
-                if option == "WITHSCORES" { with_scores = true; option_index += 1 }
-                else if option == "REV" && name == "ZRANGE" { reverse = true; option_index += 1 }
-                else if option == "BYSCORE" && name == "ZRANGE" { by_score = true; option_index += 1 }
-                else if option == "LIMIT" && option_index + 2 < argument_count {
-                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
-                    limit_count = parse_redis_i64(arguments[option_index + 2])?
-                    has_limit = true
-                    option_index += 3
-                } else {
-                    fail Error.SyntaxError
-                }
-            }
-            let entries = zset_sorted_entries(mut store, database, arguments[1])?
-            if reverse { entries.reverse() }
-            let selected: Vec<ScoredMember> = []
-            if by_score {
-                let minimum = parse_score_bound(if reverse { arguments[3] } else { arguments[2] })?
-                let maximum = parse_score_bound(if reverse { arguments[2] } else { arguments[3] })?
-                let matched: Vec<ScoredMember> = [
-                    ScoredMember { member: entry.member.clone(), score: entry.score }
-                    for entry in entries
-                    if score_in_bounds(entry.score, minimum, maximum)
-                ]
-                if has_limit {
-                    if limit_offset >= 0 && limit_offset.to_u64() < matched.len() {
-                        let start = limit_offset.to_u64()
-                        let end = if limit_count < 0 { matched.len() } else { std.num.min(matched.len(), start + limit_count.to_u64()) }
-                        for index in start..end {
-                            selected.push(ScoredMember { member: matched[index].member.clone(), score: matched[index].score })
-                        }
-                    }
-                } else {
-                    selected = move matched
-                }
-            } else {
-                let start = parse_redis_i64(arguments[2])?
-                let stop = parse_redis_i64(arguments[3])?
-                let range = normalize_inclusive_range(start, stop, entries.len())
-                if !range.is_empty {
-                    for index in range.start..=range.stop {
-                        selected.push(ScoredMember { member: entries[index].member.clone(), score: entries[index].score })
-                    }
-                }
-            }
-            CommandOutcome.keep_open(zset_replies(selected, with_scores))
-        },
-        "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" => {
-            if argument_count < 4 { return wrong_arity(lower_ascii(arguments[0])) }
-            let reverse = name == "ZREVRANGEBYSCORE"
-            let minimum = parse_score_bound(if reverse { arguments[3] } else { arguments[2] })?
-            let maximum = parse_score_bound(if reverse { arguments[2] } else { arguments[3] })?
-            let with_scores = false
-            let limit_offset: i64 = 0
-            let limit_count: i64 = -1
-            let has_limit = false
-            let option_index: u64 = 4
-            while option_index < argument_count {
-                let option = upper_ascii(arguments[option_index])
-                if option == "WITHSCORES" { with_scores = true; option_index += 1 }
-                else if option == "LIMIT" && option_index + 2 < argument_count {
-                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
-                    limit_count = parse_redis_i64(arguments[option_index + 2])?
-                    has_limit = true
-                    option_index += 3
-                } else {
-                    fail Error.SyntaxError
-                }
-            }
-            let entries = zset_sorted_entries(mut store, database, arguments[1])?
-            if reverse { entries.reverse() }
-            let matched: Vec<ScoredMember> = [
-                ScoredMember { member: entry.member.clone(), score: entry.score }
-                for entry in entries
-                if score_in_bounds(entry.score, minimum, maximum)
-            ]
-            let selected: Vec<ScoredMember> = []
-            if has_limit {
-                if limit_offset >= 0 && limit_offset.to_u64() < matched.len() {
-                    let start = limit_offset.to_u64()
-                    let end = if limit_count < 0 { matched.len() } else { std.num.min(matched.len(), start + limit_count.to_u64()) }
-                    for index in start..end {
-                        selected.push(ScoredMember { member: matched[index].member.clone(), score: matched[index].score })
-                    }
-                }
-            } else {
-                selected = move matched
-            }
-            CommandOutcome.keep_open(zset_replies(selected, with_scores))
-        },
-        "ZREMRANGEBYRANK" => {
-            if argument_count != 4 { return wrong_arity("zremrangebyrank") }
-            let start = parse_redis_i64(arguments[2])?
-            let stop = parse_redis_i64(arguments[3])?
-            let entries = zset_sorted_entries(mut store, database, arguments[1])?
-            let range = normalize_inclusive_range(start, stop, entries.len())
-            if range.is_empty { return integer_outcome(0) }
-            let to_remove: Vec<Vec<u8>> = [entries[index].member.clone() for index in range.start..=range.stop]
-            let removed = zset_rem(mut store, database, arguments[1], to_remove)?
-            if removed > 0 { record_mutation(database, arguments) }
-            integer_outcome(removed)
-        },
-        "ZREMRANGEBYSCORE" => {
-            if argument_count != 4 { return wrong_arity("zremrangebyscore") }
-            let minimum = parse_score_bound(arguments[2])?
-            let maximum = parse_score_bound(arguments[3])?
-            let entries = zset_sorted_entries(mut store, database, arguments[1])?
-            let to_remove: Vec<Vec<u8>> = [
-                entry.member.clone()
-                for entry in entries
-                if score_in_bounds(entry.score, minimum, maximum)
-            ]
-            if to_remove.len() == 0 { return integer_outcome(0) }
-            let removed = zset_rem(mut store, database, arguments[1], to_remove)?
-            if removed > 0 { record_mutation(database, arguments) }
-            integer_outcome(removed)
-        },
-        "ZPOPMIN" | "ZPOPMAX" => {
-            if argument_count < 2 || argument_count > 3 { return wrong_arity(lower_ascii(arguments[0])) }
-            let count: u64 = if argument_count == 3 {
-                let raw = parse_redis_i64(arguments[2])?
-                if raw < 0 { fail Error.OutOfRange }
-                raw.to_u64()
-            } else {
-                1
-            }
-            let entries = zset_sorted_entries(mut store, database, arguments[1])?
-            if name == "ZPOPMAX" { entries.reverse() }
-            let take_count = std.num.min(count, entries.len())
-            let popped: Vec<ScoredMember> = [
-                ScoredMember { member: entries[index].member.clone(), score: entries[index].score }
-                for index in 0..take_count
-            ]
-            let to_remove: Vec<Vec<u8>> = [entries[index].member.clone() for index in 0..take_count]
-            if to_remove.len() > 0 {
-                let _ = zset_rem(mut store, database, arguments[1], to_remove)?
-                record_mutation(database, arguments)
-            }
-            CommandOutcome.keep_open(zset_replies(popped, true))
-        },
-        _ => error_outcome("ERR unknown command"),
-    }
-}

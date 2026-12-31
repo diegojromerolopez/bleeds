@@ -72,6 +72,45 @@ pub struct ScoredMember {
     pub score: f64
 }
 
+/// Monotonic `<ms>-<seq>` entry identifier for Redis Streams.
+@derive(Copy, Eq, Show)
+pub struct StreamId {
+    pub ms: u64
+    pub seq: u64
+}
+
+/// One field-value entry stored inside a Redis Stream.
+pub struct StreamEntry {
+    pub id: StreamId
+    pub fields: Vec<(Vec<u8>, Vec<u8>)>
+}
+
+/// One unacknowledged delivery tracked in a Consumer Group's Pending Entries List (PEL).
+pub struct PendingEntry {
+    pub id: StreamId
+    pub consumer: Vec<u8>
+    pub delivery_time_ms: i64
+    pub delivery_count: u64
+}
+
+/// One Consumer Group attached to a Redis Stream.
+pub struct ConsumerGroup {
+    pub name: Vec<u8>
+    pub last_delivered_id: StreamId
+    pub entries_read: Option<u64>
+    pub consumers: Map<Vec<u8>, i64>
+    pub pel: Vec<PendingEntry>
+}
+
+/// In-memory Redis Stream state (entries, monotonic ID watermarks, and consumer groups).
+pub struct StreamData {
+    pub entries: Vec<StreamEntry>
+    pub last_id: StreamId
+    pub max_deleted_id: StreamId
+    pub entries_added: u64
+    pub groups: Vec<ConsumerGroup>
+}
+
 /// Value stored under a key in the in-memory database.
 pub enum Value {
     String(Vec<u8>)
@@ -79,6 +118,7 @@ pub enum Value {
     Hash(Map<Vec<u8>, Vec<u8>>)
     Set(Map<Vec<u8>, bool>)
     ZSet(Map<Vec<u8>, f64>)
+    Stream(StreamData)
 }
 
 /// Returns the Redis `TYPE` name for a stored value.
@@ -89,6 +129,7 @@ pub fn Value.type_name(value: Value) -> str {
         .Hash(_) => "hash",
         .Set(_) => "set",
         .ZSet(_) => "zset",
+        .Stream(_) => "stream",
     }
 }
 
@@ -105,11 +146,29 @@ pub enum Error {
     NotInteger
     IntegerOverflow
     NotFloat
+    FloatOverflow
+    ValueNaNOrInf
+    ResultingNaN
+    InvalidLexRange
+    NotValidHll
+    InvalidHllObj
+    InvalidStreamId
+    StreamIdZero
+    StreamIdTooSmall
+    BusyGroup
+    NoGroup
     OutOfRange
     MaxBulkSize
     SyntaxError
     IndexOutOfRange
     NoSuchKey
+    BusyKey
+    InvalidDump
+    InvalidBit
+    InvalidBitOffset
+    InvalidBitfieldType
+    BitfieldRoWrite
+    SortFloatError
 }
 
 /// Renders an `Error` as its canonical Redis RESP wire error string.
@@ -120,42 +179,94 @@ impl std.Show for Error {
             .NotInteger => "ERR value is not an integer or out of range",
             .IntegerOverflow => "ERR increment or decrement would overflow",
             .NotFloat => "ERR value is not a valid float",
+            .FloatOverflow => "ERR increment would produce NaN or Infinity",
+            .ValueNaNOrInf => "ERR value is NaN or Infinity",
+            .ResultingNaN => "ERR resulting score is not a number (NaN)",
+            .InvalidLexRange => "ERR min or max not valid string range item",
+            .NotValidHll => "WRONGTYPE Key is not a valid HyperLogLog string value.",
+            .InvalidHllObj => "INVALIDOBJ Corrupted HLL object detected",
+            .InvalidStreamId => "ERR Invalid stream ID specified as stream command argument",
+            .StreamIdZero => "ERR The ID specified in XADD must be greater than 0-0",
+            .StreamIdTooSmall => "ERR The ID specified in XADD is equal or smaller than the target stream top item",
+            .BusyGroup => "BUSYGROUP Consumer Group name already exists",
+            .NoGroup => "NOGROUP No such key or consumer group",
             .OutOfRange => "ERR value is out of range, must be positive",
             .MaxBulkSize => "ERR string exceeds maximum allowed size (proto-max-bulk-len)",
             .SyntaxError => "ERR syntax error",
             .IndexOutOfRange => "ERR index out of range",
             .NoSuchKey => "ERR no such key",
+            .BusyKey => "BUSYKEY Target key name already exists.",
+            .InvalidDump => "ERR DUMP payload version or checksum are wrong",
+            .InvalidBit => "ERR The bit argument must be 1 or 0.",
+            .InvalidBitOffset => "ERR bit offset is not an integer or out of range",
+            .InvalidBitfieldType => "ERR Invalid bitfield type. Use something like i16 u8. Note that u64 is not supported but i64 is.",
+            .BitfieldRoWrite => "ERR BITFIELD_RO only supports the GET subcommand",
+            .SortFloatError => "ERR One or more scores can't be converted into double",
         }
         output.push(message)
     }
 }
 
-/// Structured RESP2 reply value serialized onto a client's output buffer.
+/// Structured RESP2/RESP3 reply value serialized onto a client's output buffer.
 pub enum Reply {
     SimpleString(str)
     Error(str)
     Integer(i64)
+    Double(f64)
     BulkBytes(Vec<u8>)
     BulkString(str)
     NullBulk
     NullArray
     Array(Vec<Reply>)
+    Map(Vec<(Reply, Reply)>)
+    Push(Vec<Reply>)
+    NoReply
+}
+
+/// Blocking command operation waiting for data on one or more keys.
+pub enum BlockedOp {
+    ListPop { keys: Vec<Vec<u8>>, side: ListSide }
+    ListMove { source: Vec<u8>, destination: Vec<u8>, source_side: ListSide, dest_side: ListSide }
+    ListMPop { keys: Vec<Vec<u8>>, side: ListSide, count: u64 }
+    ZSetPop { keys: Vec<Vec<u8>>, pop_max: bool }
+    ZSetMPop { keys: Vec<Vec<u8>>, pop_max: bool, count: u64 }
+    StreamRead { keys: Vec<Vec<u8>>, ids: Vec<StreamId>, count: Option<u64> }
+    StreamReadGroup { group: Vec<u8>, consumer: Vec<u8>, keys: Vec<Vec<u8>>, count: Option<u64>, no_ack: bool }
+}
+
+/// Active blocking wait request attached to a client connection.
+pub struct BlockedRequest {
+    pub database: DbIndex
+    pub deadline_ms: Option<i64>
+    pub op: BlockedOp
 }
 
 /// Result of executing one client command.
 pub struct CommandOutcome {
     pub reply: Reply
+    pub extra_replies: Vec<Reply>
     pub should_close: bool
+    pub blocked: Option<BlockedRequest>
 }
 
 /// Constructs a normal (keep-open) command outcome.
 pub fn CommandOutcome.keep_open(move reply: Reply) -> CommandOutcome {
-    CommandOutcome { reply: move reply, should_close: false }
+    CommandOutcome { reply: move reply, extra_replies: [], should_close: false, blocked: .None }
+}
+
+/// Constructs an outcome with multiple sequential replies (used by `SUBSCRIBE`/`UNSUBSCRIBE`).
+pub fn CommandOutcome.multi_reply(move replies: Vec<Reply>) -> CommandOutcome {
+    CommandOutcome { reply: .NoReply, extra_replies: move replies, should_close: false, blocked: .None }
+}
+
+/// Constructs a blocking outcome suspending the client until unblocked or timed out.
+pub fn CommandOutcome.block(move request: BlockedRequest) -> CommandOutcome {
+    CommandOutcome { reply: .NoReply, extra_replies: [], should_close: false, blocked: .Some(move request) }
 }
 
 /// Constructs an outcome that flushes the reply and closes the connection.
 pub fn CommandOutcome.close_after(move reply: Reply) -> CommandOutcome {
-    CommandOutcome { reply: move reply, should_close: true }
+    CommandOutcome { reply: move reply, extra_replies: [], should_close: true, blocked: .None }
 }
 
 /// One parsed Redis command: a non-empty list of raw byte arguments.
@@ -235,6 +346,45 @@ pub enum ZAddCondition {
     IfLess
     IfPresentAndGreater
     IfPresentAndLess
+}
+
+/// Unit for `BITCOUNT` and `BITPOS` index arguments (`BYTE` vs `BIT`).
+@derive(Copy, Eq, Show)
+pub enum BitUnit {
+    Bytes
+    Bits
+}
+
+/// Bitwise operation kind for `BITOP`.
+@derive(Copy, Eq, Show)
+pub enum BitOp {
+    And
+    Or
+    Xor
+    Not
+}
+
+/// Overflow policy for `BITFIELD` `SET` and `INCRBY` subcommands.
+@derive(Copy, Eq, Show)
+pub enum BitfieldOverflow {
+    Wrap
+    Sat
+    Fail
+}
+
+/// Bitfield integer encoding (`u1..u63` or `i1..i64`).
+@derive(Copy, Eq, Show)
+pub struct BitfieldType {
+    pub signed: bool
+    pub bits: u64
+}
+
+/// One parsed `BITFIELD` subcommand.
+@derive(Copy, Eq, Show)
+pub enum BitfieldCommand {
+    Get { encoding: BitfieldType, offset: u64 }
+    Set { encoding: BitfieldType, offset: u64, value: i64, overflow: BitfieldOverflow }
+    IncrBy { encoding: BitfieldType, offset: u64, increment: i64, overflow: BitfieldOverflow }
 }
 
 /// Score bound parsed from Redis `ZRANGEBYSCORE` / `ZCOUNT` syntax (`1.5`, `(1.5`, `-inf`, `+inf`).
@@ -332,7 +482,7 @@ pub fn parse_redis_f64(bytes: [u8], allow_infinity: bool) -> f64 fails { Error }
     parsed
 }
 
-/// Formats a finite `f64` in compact Redis style (normalizing `-0` to `0`).
+/// Formats a finite `f64` in compact Redis style (normalizing `-0` to `0` and `eNN` to `e+NN`).
 pub fn format_redis_f64(value: f64) -> Vec<u8> {
     if value == 0.0 {
         return b"0"
@@ -342,7 +492,16 @@ pub fn format_redis_f64(value: f64) -> Vec<u8> {
     }
     let output = ""
     std.text.push_f64_shortest_compact(mut output, value)
-    std.bytes.of_str(output)
+    let raw = std.bytes.of_str(output)
+    let result: Vec<u8> = Vec.with_capacity(raw.len() + 1)
+    for index in 0..raw.len() {
+        let byte = raw[index]
+        result.push(byte)
+        if byte == 'e' && index + 1 < raw.len() && raw[index + 1] >= '0' && raw[index + 1] <= '9' {
+            result.push('+')
+        }
+    }
+    result
 }
 
 /// Parses a Redis sorted-set score bound (`1.5`, `(1.5`, `-inf`, `+inf`).

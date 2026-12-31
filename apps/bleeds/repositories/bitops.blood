@@ -1,0 +1,574 @@
+/// Bitmap and Bitfield repository operations (`BITCOUNT`, `BITPOS`, `BITOP`, `BITFIELD`).
+namespace bleeds
+
+/// Maximum bit offset allowed by Redis bitmaps/bitfields (`512 MiB * 8 = 2^32` bits).
+pub const MAX_BIT_OFFSET: u64 = 4_294_967_296
+
+/// Counts set bits (`1`) in a single byte.
+priv fn popcount_byte(byte: u8) -> u64 {
+    let count: u64 = 0
+    let remaining = byte
+    while remaining != 0 {
+        count += (remaining & 1).to_u64()
+        remaining = remaining >> 1
+    }
+    count
+}
+
+/// Reads bit `bit_index` (MSB-first within each byte) from `bytes`, returning `0` past end.
+priv fn read_bit_at(bytes: [u8], bit_index: u64) -> u64 {
+    let byte_index = bit_index / 8
+    if byte_index >= bytes.len() {
+        return 0
+    }
+    let shift: u8 = (7 - (bit_index % 8)).to_u8()
+    ((bytes[byte_index] >> shift) & 1).to_u64()
+}
+
+/// Writes `bit_value` (`0` or `1`) at `bit_index` (MSB-first) in `bytes`.
+priv fn write_bit_at(mut bytes: Vec<u8>, bit_index: u64, bit_value: u64)
+    requires bit_index / 8 < bytes.len()
+{
+    let byte_index = bit_index / 8
+    let shift: u8 = (7 - (bit_index % 8)).to_u8()
+    let mask: u8 = 1u8 << shift
+    if (bit_value & 1) != 0 {
+        bytes[byte_index] = bytes[byte_index] | mask
+    } else {
+        bytes[byte_index] = bytes[byte_index] & (~mask)
+    }
+}
+
+/// Counts set bits in `key` over inclusive range `[raw_start, raw_end]` in `BYTE` or `BIT` units.
+pub fn bit_count(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    raw_start: Option<i64>,
+    raw_end: Option<i64>,
+    unit: BitUnit,
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some(bytes) = get_string(mut store, database, key)? else {
+        return 0
+    }
+    let byte_len = bytes.len()
+    if byte_len == 0 {
+        return 0
+    }
+    let total: i64 = match unit {
+        .Bytes => byte_len.to_i64(),
+        .Bits => (byte_len * 8).to_i64(),
+    }
+    let start: i64 = match raw_start {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let end: i64 = match raw_end {
+        .Some(v) => v,
+        .None => total - 1,
+    }
+    if start < 0 && end < 0 && start > end {
+        return 0
+    }
+    let adj_start = if start < 0 {
+        std.i64.checked_add(total, start) catch { std.Overflow => -1 }
+    } else {
+        start
+    }
+    let adj_end = if end < 0 {
+        std.i64.checked_add(total, end) catch { std.Overflow => -1 }
+    } else {
+        end
+    }
+    if adj_end < 0 {
+        return 0
+    }
+    let clamped_start: u64 = if adj_start < 0 { 0 } else if adj_start >= total { return 0 } else { adj_start.to_u64() }
+    let clamped_end: u64 = if adj_end >= total { (total - 1).to_u64() } else { adj_end.to_u64() }
+    if clamped_start > clamped_end {
+        return 0
+    }
+    let total_bits: u64 = 0
+    match unit {
+        .Bytes => {
+            for index in clamped_start..=clamped_end {
+                total_bits += popcount_byte(bytes[index])
+            }
+        },
+        .Bits => {
+            let cursor = clamped_start
+            while cursor <= clamped_end && (cursor % 8) != 0 {
+                total_bits += read_bit_at(bytes, cursor)
+                cursor += 1
+            }
+            while cursor + 7 <= clamped_end {
+                total_bits += popcount_byte(bytes[cursor / 8])
+                cursor += 8
+            }
+            while cursor <= clamped_end {
+                total_bits += read_bit_at(bytes, cursor)
+                cursor += 1
+            }
+        },
+    }
+    total_bits.to_i64()
+}
+
+/// Finds the first bit equal to `target_bit` (`0` or `1`) in `key` within `[raw_start, raw_end]`.
+pub fn bit_pos(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    target_bit: u8,
+    raw_start: Option<i64>,
+    raw_end: Option<i64>,
+    unit: BitUnit,
+) -> i64 needs { std.sys.Clock } fails { Error }
+    requires target_bit <= 1
+{
+    let maybe_bytes = get_string(mut store, database, key)?
+    let .Some(bytes) = maybe_bytes else {
+        return if target_bit == 1 { -1 } else { 0 }
+    }
+    let byte_len = bytes.len()
+    if byte_len == 0 {
+        return if target_bit == 1 { -1 } else { 0 }
+    }
+    let total: i64 = match unit {
+        .Bytes => byte_len.to_i64(),
+        .Bits => (byte_len * 8).to_i64(),
+    }
+    let start_in = match raw_start {
+        .Some(v) => v,
+        .None => 0,
+    }
+    let end_given = raw_end is .Some(_)
+    let end_in = match raw_end {
+        .Some(v) => v,
+        .None => total - 1,
+    }
+    let adj_start = if start_in < 0 {
+        std.i64.checked_add(total, start_in) catch { std.Overflow => -1 }
+    } else {
+        start_in
+    }
+    let adj_end = if end_in < 0 {
+        std.i64.checked_add(total, end_in) catch { std.Overflow => -1 }
+    } else {
+        end_in
+    }
+    let clamped_start = if adj_start < 0 { 0i64 } else { adj_start }
+    let clamped_end = if adj_end < 0 { 0i64 } else if adj_end >= total { total - 1 } else { adj_end }
+    if adj_end < 0 || clamped_start >= total || clamped_start > clamped_end {
+        return -1
+    }
+    let bit_start: u64 = match unit {
+        .Bytes => clamped_start.to_u64() * 8,
+        .Bits => clamped_start.to_u64(),
+    }
+    let bit_end: u64 = match unit {
+        .Bytes => (clamped_end.to_u64() + 1) * 8 - 1,
+        .Bits => clamped_end.to_u64(),
+    }
+    let target: u64 = target_bit.to_u64()
+    let cursor = bit_start
+    while cursor <= bit_end {
+        if (cursor % 8) == 0 && cursor + 7 <= bit_end {
+            let byte = bytes[cursor / 8]
+            let skip_byte = (target == 1 && byte == 0) || (target == 0 && byte == 255)
+            if skip_byte {
+                cursor += 8
+                continue
+            }
+        }
+        if read_bit_at(bytes, cursor) == target {
+            return cursor.to_i64()
+        }
+        cursor += 1
+    }
+    if target_bit == 0 && !end_given {
+        (byte_len * 8).to_i64()
+    } else {
+        -1
+    }
+}
+
+/// Applies bitwise `operation` across `source_keys` and stores the result into `destination`.
+pub fn bit_op(
+    mut store: Store,
+    database: DbIndex,
+    operation: BitOp,
+    destination: [u8],
+    source_keys: [Vec<u8>],
+) -> i64 needs { std.sys.Clock } fails { Error }
+    requires source_keys.len() > 0
+{
+    let sources: Vec<Vec<u8>> = Vec.with_capacity(source_keys.len())
+    let max_len: u64 = 0
+    for key in source_keys {
+        let bytes = get_string(mut store, database, key)? ?? []
+        if bytes.len() > max_len {
+            max_len = bytes.len()
+        }
+        sources.push(move bytes)
+    }
+    if max_len == 0 {
+        let _ = store.databases[database].entries.remove(destination.to_vec())
+        touch_revision(mut store, database, destination)
+        return 0
+    }
+    let result: Vec<u8> = Vec.filled(max_len, 0)
+    match operation {
+        .Not => {
+            let first = sources[0]
+            for index in 0..max_len {
+                let byte = if index < first.len() { first[index] } else { 0u8 }
+                result[index] = ~byte
+            }
+        },
+        .And => {
+            for index in 0..max_len {
+                let acc: u8 = 255
+                for src in sources {
+                    let byte = if index < src.len() { src[index] } else { 0u8 }
+                    acc = acc & byte
+                }
+                result[index] = acc
+            }
+        },
+        .Or => {
+            for index in 0..max_len {
+                let acc: u8 = 0
+                for src in sources {
+                    let byte = if index < src.len() { src[index] } else { 0u8 }
+                    acc = acc | byte
+                }
+                result[index] = acc
+            }
+        },
+        .Xor => {
+            for index in 0..max_len {
+                let acc: u8 = 0
+                for src in sources {
+                    let byte = if index < src.len() { src[index] } else { 0u8 }
+                    acc = acc ^ byte
+                }
+                result[index] = acc
+            }
+        },
+    }
+    store.databases[database].entries.insert(
+        destination.to_vec(),
+        Entry { value: .String(move result), expire_at_ms: .None },
+    )
+    touch_revision(mut store, database, destination)
+    max_len.to_i64()
+}
+
+/// Reads an unsigned `bits`-wide big-endian bitfield starting at `offset`.
+@overflow(wrap)
+priv fn read_unsigned_bitfield(bytes: [u8], offset: u64, bits: u64) -> u64
+    requires bits >= 1 && bits <= 64
+{
+    let value: u64 = 0
+    for step in 0..bits {
+        value = (value << 1) | read_bit_at(bytes, offset + step)
+    }
+    value
+}
+
+/// Writes the low `bits` of `raw_value` big-endian starting at `offset`.
+@overflow(wrap)
+priv fn write_raw_bitfield(mut bytes: Vec<u8>, offset: u64, bits: u64, raw_value: u64) -> bool
+    requires bits >= 1 && bits <= 64
+{
+    let changed = false
+    for step in 0..bits {
+        let shift = bits - 1 - step
+        let bit = (raw_value >> shift) & 1
+        let bit_index = offset + step
+        if read_bit_at(bytes, bit_index) != bit {
+            changed = true
+        }
+        write_bit_at(mut bytes, bit_index, bit)
+    }
+    changed
+}
+
+/// Sign-extends an unsigned `bits`-wide two's-complement value to `i64`.
+@overflow(wrap)
+priv fn sign_extend_bitfield(raw: u64, bits: u64) -> i64
+    requires bits >= 1 && bits <= 64
+{
+    if bits == 64 {
+        raw.to_i64()
+    } else {
+        let sign_bit: u64 = 1u64 << (bits - 1)
+        if (raw & sign_bit) != 0 {
+            let mask: u64 = ~((1u64 << bits) - 1)
+            (raw | mask).to_i64()
+        } else {
+            raw.to_i64()
+        }
+    }
+}
+
+/// Truncates a signed value to `bits` using two's complement wrap semantics.
+@overflow(wrap)
+priv fn wrap_signed_bitfield(value: i64, bits: u64) -> (i64, u64)
+    requires bits >= 1 && bits <= 64
+{
+    let raw = value.to_u64()
+    if bits == 64 {
+        (value, raw)
+    } else {
+        let mask: u64 = (1u64 << bits) - 1
+        let masked = raw & mask
+        (sign_extend_bitfield(masked, bits), masked)
+    }
+}
+
+/// Truncates an unsigned value to `bits` using wrap semantics.
+@overflow(wrap)
+priv fn wrap_unsigned_bitfield(value: u64, bits: u64) -> u64
+    requires bits >= 1 && bits <= 63
+{
+    let mask: u64 = (1u64 << bits) - 1
+    value & mask
+}
+
+/// Computes `(min_val, max_val)` for a signed `bits`-wide integer (`1..=64`).
+@overflow(wrap)
+priv fn signed_bitfield_bounds(bits: u64) -> (i64, i64)
+    requires bits >= 1 && bits <= 64
+{
+    if bits == 64 {
+        (std.i64.MIN, std.i64.MAX)
+    } else {
+        let max_val: i64 = ((1u64 << (bits - 1)) - 1).to_i64()
+        let min_val: i64 = -((1u64 << (bits - 1)).to_i64())
+        (min_val, max_val)
+    }
+}
+
+/// Applies a signed `INCRBY` (`current + delta`) under `overflow` policy, returning `.None` on `FAIL`.
+@overflow(wrap)
+priv fn apply_signed_incr(
+    current: i64,
+    delta: i64,
+    bits: u64,
+    overflow: BitfieldOverflow,
+) -> Option<(i64, u64)>
+    requires bits >= 1 && bits <= 64
+{
+    let (min_val, max_val) = signed_bitfield_bounds(bits)
+    let overflowed_up = delta > 0 && current > max_val - delta
+    let overflowed_down = delta < 0 && current < min_val - delta
+    if !overflowed_up && !overflowed_down {
+        let sum = current + delta
+        let (signed_val, raw) = wrap_signed_bitfield(sum, bits)
+        return .Some((signed_val, raw))
+    }
+    match overflow {
+        .Fail => .None,
+        .Sat => {
+            let clamped = if overflowed_up { max_val } else { min_val }
+            .Some(wrap_signed_bitfield(clamped, bits))
+        },
+        .Wrap => {
+            let wrapped_raw = current.to_u64() + delta.to_u64()
+            if bits == 64 {
+                .Some((wrapped_raw.to_i64(), wrapped_raw))
+            } else {
+                let mask: u64 = (1u64 << bits) - 1
+                let masked = wrapped_raw & mask
+                .Some((sign_extend_bitfield(masked, bits), masked))
+            }
+        },
+    }
+}
+
+/// Applies an unsigned `INCRBY` (`current + delta`) under `overflow` policy (`bits <= 63`).
+@overflow(wrap)
+priv fn apply_unsigned_incr(
+    current: u64,
+    delta: i64,
+    bits: u64,
+    overflow: BitfieldOverflow,
+) -> Option<u64>
+    requires bits >= 1 && bits <= 63
+{
+    let max_val: u64 = (1u64 << bits) - 1
+    if delta >= 0 {
+        let add = delta.to_u64()
+        if add > max_val - current {
+            match overflow {
+                .Fail => .None,
+                .Sat => .Some(max_val),
+                .Wrap => .Some(wrap_unsigned_bitfield(current + add, bits)),
+            }
+        } else {
+            .Some(current + add)
+        }
+    } else {
+        let sub = delta.unsigned_abs()
+        if sub > current {
+            match overflow {
+                .Fail => .None,
+                .Sat => .Some(0),
+                .Wrap => .Some(wrap_unsigned_bitfield(current - sub, bits)),
+            }
+        } else {
+            .Some(current - sub)
+        }
+    }
+}
+
+/// Converts a `SET` value for `encoding` under `overflow` policy, returning `.None` on `FAIL`.
+@overflow(wrap)
+priv fn apply_bitfield_set(
+    value: i64,
+    encoding: BitfieldType,
+    overflow: BitfieldOverflow,
+) -> Option<u64>
+    requires encoding.bits >= 1 && encoding.bits <= 64
+{
+    if encoding.signed {
+        let (min_val, max_val) = signed_bitfield_bounds(encoding.bits)
+        if value > max_val || value < min_val {
+            match overflow {
+                .Fail => .None,
+                .Sat => {
+                    let clamped = if value > max_val { max_val } else { min_val }
+                    let (_, raw) = wrap_signed_bitfield(clamped, encoding.bits)
+                    .Some(raw)
+                },
+                .Wrap => {
+                    let (_, raw) = wrap_signed_bitfield(value, encoding.bits)
+                    .Some(raw)
+                },
+            }
+        } else {
+            let (_, raw) = wrap_signed_bitfield(value, encoding.bits)
+            .Some(raw)
+        }
+    } else {
+        let max_val: u64 = (1u64 << encoding.bits) - 1
+        if value < 0 {
+            match overflow {
+                .Fail => .None,
+                .Sat => .Some(0),
+                .Wrap => .Some(wrap_unsigned_bitfield(value.to_u64(), encoding.bits)),
+            }
+        } else if value.to_u64() > max_val {
+            match overflow {
+                .Fail => .None,
+                .Sat => .Some(max_val),
+                .Wrap => .Some(wrap_unsigned_bitfield(value.to_u64(), encoding.bits)),
+            }
+        } else {
+            .Some(value.to_u64())
+        }
+    }
+}
+
+/// Executes a sequence of `BITFIELD` subcommands atomically on `key`.
+pub fn bitfield_execute(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    operations: [BitfieldCommand],
+) -> Vec<Option<i64>> needs { std.sys.Clock } fails { Error } {
+    let live = ensure_live(mut store, database, key)
+    let bytes: Vec<u8> = if live {
+        get_string(mut store, database, key)? ?? []
+    } else {
+        []
+    }
+    let results: Vec<Option<i64>> = Vec.with_capacity(operations.len())
+    let has_write = false
+    let actually_mutated = false
+    for operation in operations {
+        match operation {
+            .Get { encoding, offset } => {
+                let raw = read_unsigned_bitfield(bytes, offset, encoding.bits)
+                let decoded = if encoding.signed {
+                    sign_extend_bitfield(raw, encoding.bits)
+                } else {
+                    raw.to_i64()
+                }
+                results.push(.Some(decoded))
+            },
+            .Set { encoding, offset, value, overflow } => {
+                let old_raw = read_unsigned_bitfield(bytes, offset, encoding.bits)
+                let old_val = if encoding.signed {
+                    sign_extend_bitfield(old_raw, encoding.bits)
+                } else {
+                    old_raw.to_i64()
+                }
+                match apply_bitfield_set(value, encoding, overflow) {
+                    .None => results.push(.None),
+                    .Some(new_raw) => {
+                        let needed_bytes = (offset + encoding.bits + 7) / 8
+                        let grew = needed_bytes > bytes.len()
+                        if grew {
+                            bytes.resize_u8(needed_bytes, 0)
+                        }
+                        let bit_changed = write_raw_bitfield(mut bytes, offset, encoding.bits, new_raw)
+                        has_write = true
+                        if !live || grew || bit_changed {
+                            actually_mutated = true
+                        }
+                        results.push(.Some(old_val))
+                    },
+                }
+            },
+            .IncrBy { encoding, offset, increment, overflow } => {
+                let old_raw = read_unsigned_bitfield(bytes, offset, encoding.bits)
+                let next_pair: Option<(i64, u64)> = if encoding.signed {
+                    let current = sign_extend_bitfield(old_raw, encoding.bits)
+                    apply_signed_incr(current, increment, encoding.bits, overflow)
+                } else {
+                    match apply_unsigned_incr(old_raw, increment, encoding.bits, overflow) {
+                        .Some(next_u) => .Some((next_u.to_i64(), next_u)),
+                        .None => .None,
+                    }
+                }
+                match next_pair {
+                    .None => results.push(.None),
+                    .Some((reply_val, new_raw)) => {
+                        let needed_bytes = (offset + encoding.bits + 7) / 8
+                        let grew = needed_bytes > bytes.len()
+                        if grew {
+                            bytes.resize_u8(needed_bytes, 0)
+                        }
+                        let bit_changed = write_raw_bitfield(mut bytes, offset, encoding.bits, new_raw)
+                        has_write = true
+                        if !live || grew || bit_changed {
+                            actually_mutated = true
+                        }
+                        results.push(.Some(reply_val))
+                    },
+                }
+            },
+        }
+    }
+    if has_write {
+        let expire_at: Option<i64> = if live {
+            match store.databases[database].entries.index_of_slice_opt(key) {
+                .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .String(move bytes), expire_at_ms: expire_at },
+        )
+        if actually_mutated {
+            touch_revision(mut store, database, key)
+        }
+    }
+    results
+}

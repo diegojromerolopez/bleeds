@@ -1,0 +1,316 @@
+/// Pub/Sub broker and command handlers (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`,
+/// `SSUBSCRIBE`, `SUNSUBSCRIBE`, `PUBLISH`, `SPUBLISH`, `PUBSUB`).
+namespace bleeds
+
+/// Returns total active subscriptions (channels + patterns + shard channels) for `client_id`.
+pub fn pubsub_client_total(store: Store, client_id: i32) -> i64 {
+    match store.pubsub_clients.index_of_opt(client_id) {
+        .None => 0,
+        .Some(index) => {
+            let entry = store.pubsub_clients.values_view()[index]
+            (entry.channels.len() + entry.patterns.len() + entry.shard_channels.len()).to_i64()
+        },
+    }
+}
+
+/// Removes all subscriptions for a disconnected client `client_id`.
+pub fn pubsub_unregister_client(mut store: Store, client_id: i32) {
+    let _ = store.pubsub_clients.remove(client_id)
+}
+
+/// Normalizes a `notify-keyspace-events` config flag string into Redis canonical form.
+pub fn normalize_notify_flags(raw: str) -> Result<str, str> {
+    let has_k = false
+    let has_e = false
+    let has_g = false
+    let has_str = false
+    let has_l = false
+    let has_s = false
+    let has_h = false
+    let has_z = false
+    let has_x = false
+    let has_evict = false
+    let has_t = false
+    let has_n = false
+    let has_m = false
+    let has_a = false
+    for byte in std.bytes.of_str(raw) {
+        match byte {
+            'K' => has_k = true,
+            'E' => has_e = true,
+            'g' => has_g = true,
+            '$' => has_str = true,
+            'l' => has_l = true,
+            's' => has_s = true,
+            'h' => has_h = true,
+            'z' => has_z = true,
+            'x' => has_x = true,
+            'e' => has_evict = true,
+            't' => has_t = true,
+            'n' => has_n = true,
+            'm' => has_m = true,
+            'A' => has_a = true,
+            _ => return .Err("ERR Invalid argument(s)"),
+        }
+    }
+    let out = ""
+    if has_a {
+        out.push("A")
+    } else {
+        if has_g { out.push("g") }
+        if has_str { out.push("$") }
+        if has_l { out.push("l") }
+        if has_s { out.push("s") }
+        if has_h { out.push("h") }
+        if has_z { out.push("z") }
+        if has_x { out.push("x") }
+        if has_evict { out.push("e") }
+        if has_t { out.push("t") }
+        if has_n { out.push("n") }
+        if has_m { out.push("m") }
+    }
+    if has_k { out.push("K") }
+    if has_e { out.push("E") }
+    .Ok(move out)
+}
+
+/// Emits Redis keyspace (`__keyspace@<db>__:<key>`) and/or keyevent (`__keyevent@<db>__:<event>`)
+/// notifications when enabled by `notify-keyspace-events`.
+pub fn notify_keyspace_event(
+    mut store: Store,
+    database: DbIndex,
+    category: u8,
+    event_name: str,
+    key: [u8],
+) {
+    if store.pubsub_clients.len() == 0 {
+        return
+    }
+    let flags = store.config.get_cloned("notify-keyspace-events") ?? ""
+    if flags.is_empty() {
+        return
+    }
+    let flag_bytes = std.bytes.of_str(flags)
+    let want_k = false
+    let want_e = false
+    let want_cat = false
+    for b in flag_bytes {
+        if b == 'K' { want_k = true }
+        else if b == 'E' { want_e = true }
+        else if b == category { want_cat = true }
+        else if b == 'A' && category != 'n' && category != 'm' { want_cat = true }
+    }
+    if !want_cat || (!want_k && !want_e) {
+        return
+    }
+    if want_k {
+        let ch = std.bytes.Bytes.with_capacity(24 + key.len())
+        ch.push_str("__keyspace@")
+        ch.push_u64(database)
+        ch.push_str("__:")
+        ch.push_bytes(key)
+        let _ = pubsub_publish(mut store, ch.into_vec(), std.bytes.of_str(event_name), false)
+    }
+    if want_e {
+        let ch = std.bytes.Bytes.with_capacity(24 + event_name.len())
+        ch.push_str("__keyevent@")
+        ch.push_u64(database)
+        ch.push_str("__:")
+        ch.push_str(event_name)
+        let _ = pubsub_publish(mut store, ch.into_vec(), key, false)
+    }
+}
+
+/// Ensures `client_id` has a `PubSubClient` record in `store.pubsub_clients`.
+priv fn ensure_pubsub_client(mut store: Store, client_id: i32) {
+    if !store.pubsub_clients.contains(client_id) {
+        store.pubsub_clients.insert(client_id, PubSubClient.new())
+    }
+}
+
+/// Publishes `message` to `channel` (regular or shard), enqueuing outbound push replies on `store`.
+/// Returns total number of subscriber deliveries made.
+pub fn pubsub_publish(
+    mut store: Store,
+    channel: [u8],
+    message: [u8],
+    is_shard: bool,
+) -> i64 {
+    let delivered: i64 = 0
+    let client_ids = store.pubsub_clients.keys()
+    for client_id in client_ids {
+        let .Some(index) = store.pubsub_clients.index_of_opt(client_id) else { continue }
+        let matched_direct = if is_shard {
+            store.pubsub_clients.values_view()[index].shard_channels.index_of_slice_opt(channel) is .Some(_)
+        } else {
+            store.pubsub_clients.values_view()[index].channels.index_of_slice_opt(channel) is .Some(_)
+        }
+        if matched_direct {
+            let tag = if is_shard { "smessage" } else { "message" }
+            let payload = Reply.Push([
+                .BulkString(tag),
+                .BulkBytes(channel.to_vec()),
+                .BulkBytes(message.to_vec()),
+            ])
+            store.pending_deliveries.push(PendingDelivery { client_id: client_id, reply: move payload })
+            delivered += 1
+        }
+        if !is_shard {
+            let patterns = store.pubsub_clients.values_view()[index].patterns.keys()
+            for pattern in patterns {
+                if matches_glob(pattern, channel) {
+                    let payload = Reply.Push([
+                        .BulkString("pmessage"),
+                        .BulkBytes(pattern.clone()),
+                        .BulkBytes(channel.to_vec()),
+                        .BulkBytes(message.to_vec()),
+                    ])
+                    store.pending_deliveries.push(PendingDelivery { client_id: client_id, reply: move payload })
+                    delivered += 1
+                }
+            }
+        }
+    }
+    delivered
+}
+
+/// Dispatches all Pub/Sub commands.
+pub fn handle_pubsub(
+    mut store: Store,
+    session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome {
+    let argument_count = arguments.len()
+    let cid = session.client_id
+    match name {
+        "SUBSCRIBE" | "PSUBSCRIBE" | "SSUBSCRIBE" => {
+            if argument_count < 2 { return wrong_arity(lower_ascii(arguments[0])) }
+            ensure_pubsub_client(mut store, cid)
+            let tag = lower_ascii(arguments[0])
+            let replies: Vec<Reply> = []
+            for idx in 1..argument_count {
+                let target = arguments[idx].clone()
+                if store.pubsub_clients.index_of_opt(cid) is .Some(entry_idx) {
+                    store.pubsub_clients.with_value_mut(entry_idx) { mut client =>
+                        if name == "SUBSCRIBE" {
+                            client.channels.insert(target.clone(), true)
+                        } else if name == "PSUBSCRIBE" {
+                            client.patterns.insert(target.clone(), true)
+                        } else {
+                            client.shard_channels.insert(target.clone(), true)
+                        }
+                    }
+                }
+                let total = pubsub_client_total(store, cid)
+                replies.push(.Push([.BulkString(tag.clone()), .BulkBytes(move target), .Integer(total)]))
+            }
+            CommandOutcome.multi_reply(move replies)
+        },
+        "UNSUBSCRIBE" | "PUNSUBSCRIBE" | "SUNSUBSCRIBE" => {
+            let tag = lower_ascii(arguments[0])
+            let targets: Vec<Vec<u8>> = if argument_count > 1 {
+                [arguments[i].clone() for i in 1..argument_count]
+            } else {
+                match store.pubsub_clients.index_of_opt(cid) {
+                    .None => [],
+                    .Some(entry_idx) => {
+                        let client = store.pubsub_clients.values_view()[entry_idx]
+                        if name == "UNSUBSCRIBE" {
+                            client.channels.keys()
+                        } else if name == "PUNSUBSCRIBE" {
+                            client.patterns.keys()
+                        } else {
+                            client.shard_channels.keys()
+                        }
+                    },
+                }
+            }
+            if targets.len() == 0 {
+                let total = pubsub_client_total(store, cid)
+                return CommandOutcome.multi_reply([.Push([.BulkString(tag), .NullBulk, .Integer(total)])])
+            }
+            let replies: Vec<Reply> = []
+            for target in targets {
+                if store.pubsub_clients.index_of_opt(cid) is .Some(entry_idx) {
+                    store.pubsub_clients.with_value_mut(entry_idx) { mut client =>
+                        if name == "UNSUBSCRIBE" {
+                            let _ = client.channels.remove(target.clone())
+                        } else if name == "PUNSUBSCRIBE" {
+                            let _ = client.patterns.remove(target.clone())
+                        } else {
+                            let _ = client.shard_channels.remove(target.clone())
+                        }
+                    }
+                }
+                let total = pubsub_client_total(store, cid)
+                replies.push(.Push([.BulkString(tag.clone()), .BulkBytes(target.clone()), .Integer(total)]))
+            }
+            if pubsub_client_total(store, cid) == 0 {
+                let _ = store.pubsub_clients.remove(cid)
+            }
+            CommandOutcome.multi_reply(move replies)
+        },
+        "PUBLISH" | "SPUBLISH" => {
+            if argument_count != 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let count = pubsub_publish(mut store, arguments[1], arguments[2], name == "SPUBLISH")
+            integer_outcome(count)
+        },
+        "PUBSUB" => {
+            if argument_count < 2 { return wrong_arity("pubsub") }
+            match upper_ascii(arguments[1]) {
+                "CHANNELS" | "SHARDCHANNELS" => {
+                    if argument_count > 3 { return wrong_arity("pubsub|channels") }
+                    let is_shard = upper_ascii(arguments[1]) == "SHARDCHANNELS"
+                    let pattern: Vec<u8> = if argument_count == 3 { arguments[2].clone() } else { b"*" }
+                    let unique: Map<Vec<u8>, bool> = Map.new()
+                    for client in store.pubsub_clients.values_view() {
+                        let keys = if is_shard { client.shard_channels.keys_view() } else { client.channels.keys_view() }
+                        for ch in keys {
+                            if matches_glob(pattern, ch) {
+                                unique.insert(ch.clone(), true)
+                            }
+                        }
+                    }
+                    CommandOutcome.keep_open(bytes_array_reply(unique.keys()))
+                },
+                "NUMSUB" | "SHARDNUMSUB" => {
+                    let is_shard = upper_ascii(arguments[1]) == "SHARDNUMSUB"
+                    let replies: Vec<Reply> = []
+                    for idx in 2..argument_count {
+                        let ch = arguments[idx]
+                        let count: i64 = 0
+                        for client in store.pubsub_clients.values_view() {
+                            let has = if is_shard {
+                                client.shard_channels.index_of_slice_opt(ch) is .Some(_)
+                            } else {
+                                client.channels.index_of_slice_opt(ch) is .Some(_)
+                            }
+                            if has { count += 1 }
+                        }
+                        replies.push(.BulkBytes(ch.clone()))
+                        replies.push(.Integer(count))
+                    }
+                    CommandOutcome.keep_open(.Array(move replies))
+                },
+                "NUMPAT" => {
+                    if argument_count != 2 { return wrong_arity("pubsub|numpat") }
+                    let unique_patterns: Map<Vec<u8>, bool> = Map.new()
+                    for client in store.pubsub_clients.values_view() {
+                        for pat in client.patterns.keys_view() {
+                            unique_patterns.insert(pat.clone(), true)
+                        }
+                    }
+                    integer_outcome(unique_patterns.len().to_i64())
+                },
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("PUBSUB CHANNELS [<pattern>]"),
+                    .BulkString("PUBSUB NUMSUB [<channel> ...]"),
+                    .BulkString("PUBSUB NUMPAT"),
+                ])),
+                other => error_outcome("ERR unknown subcommand '$other'"),
+            }
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
