@@ -1,0 +1,44 @@
+/// Unit tests for AOF persistence layer using Blood's in-memory `MemFs` and `Env.Test`.
+namespace bleeds
+
+test "Journal.Aof records, replays, tolerates trailing truncation, and truncates on FLUSHALL" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, Journal.Aof } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Env.Test.set(AOF_PATH_ENV, "/data/bleeds.aof")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000_000_000 })
+
+        let store = Store.new()
+        let session = ClientSession.new()
+
+        let _ = dispatch_command(
+            mut store,
+            mut session,
+            Command { arguments: [b"SET", b"live_key", b"hello", b"EX", b"60"] },
+        )
+        let _ = dispatch_command(
+            mut store,
+            mut session,
+            Command { arguments: [b"SET", b"short_key", b"gone", b"EX", b"1"] },
+        )
+        {
+            let fd = std.sys.Fs.open("/data/bleeds.aof", std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "*3\r\n$3\r\nSET\r\n$4\r\npart")?
+        }
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+
+        let restored = Store.new()
+        let replay_session = ClientSession.new()
+        let frames = read_aof_commands("/data/bleeds.aof")?
+        assert frames.len() == 2
+        for frame in move frames {
+            replay_aof_command(mut restored, mut replay_session, frame.arguments)
+        }
+        assert get_string(mut restored, 0, b"live_key")? is .Some(_)
+        assert get_string(mut restored, 0, b"short_key")? is .None
+
+        let _ = dispatch_command(mut store, mut session, Command { arguments: [b"FLUSHALL"] })
+        assert read_aof_commands("/data/bleeds.aof")?.len() == 0
+    }
+}

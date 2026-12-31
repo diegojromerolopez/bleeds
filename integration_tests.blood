@@ -1,0 +1,237 @@
+/// Full-stack integration tests mocking ONLY the lowest-level OS I/O syscalls via `std.sim.SimHost`
+/// (`SimNet`, `SimPoll`, `SimFs`, `SimClock`, `SimSysEnv`).
+/// Every Bleeds layer (TCP server event loop, RESP2 framing, command router, store, collections,
+/// active expiration, and AOF journal) executes unmodified over in-memory simulated sockets and disk.
+namespace bleeds
+
+priv fn bind_sim_server(
+    move store: Store,
+    port: Port,
+) -> (Server, i32, std.sys.Poller, std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK_IPV4), port)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_addr: true, backlog: 64 })?
+    let nonblock_error: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    let listener_fd = std.os.into_raw(move listener)
+    if nonblock_error is .Some(error) {
+        let owned = std.os.from_raw(listener_fd)
+        std.sys.Net.close_quiet(move owned)
+        fail error
+    }
+    let poller = std.sys.Poll.open() catch {
+        error => {
+            let owned = std.os.from_raw(listener_fd)
+            std.sys.Net.close_quiet(move owned)
+            fail error
+        },
+    }
+    assert register_listener(mut poller, listener_fd)
+    (Server.new(move store), listener_fd, move poller, address)
+}
+
+priv fn shutdown_sim_server(
+    mut server: Server,
+    listener_fd: i32,
+    mut poller: std.sys.Poller,
+) needs { std.sys.Net, std.sys.Poll } {
+    close_all_clients(mut server, mut poller)
+    std.sys.Poll.deregister(mut poller, listener_fd) ?? ()
+    std.sys.Poll.close(mut poller) ?? ()
+    let owned = std.os.from_raw(listener_fd)
+    std.sys.Net.close_quiet(move owned)
+}
+
+priv fn send_all_sim(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.with_capacity(payload.len())
+    buffer.push_bytes(payload)
+    let sent: u64 = 0
+    while sent < buffer.len() {
+        let written = std.sys.Net.send_from(fd, buffer, sent)?
+        if written == 0 { break }
+        sent += written
+    }
+}
+
+priv fn recv_available_sim(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } {
+    let output = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let more: bool = try {
+            let received = std.sys.Net.recv_upto(fd, mut output, 4096)?
+            received > 0
+        } catch {
+            std.sys.IoError => false,
+        }
+        if !more { break }
+    }
+    output
+}
+
+priv fn pump_steps(
+    mut server: Server,
+    listener_fd: i32,
+    mut poller: std.sys.Poller,
+    steps: u64,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    for _ in 0..steps {
+        step_once(mut server, listener_fd, mut poller, mut events, .Some(1_000_000))?
+    }
+}
+
+test "integration handles fragmented TCP reads and pipelined commands over simulated sockets" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        Journal.None,
+    } {
+        let (server, listener_fd, poller, address) = bind_sim_server(Store.new(), 6379)?
+        let client = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+
+        send_all_sim(client, b"*3\r\n$3\r\nSET\r\n$3\r\nkey")?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+        assert recv_available_sim(client).len() == 0
+
+        send_all_sim(
+            client,
+            b"\r\n$5\r\nvalue\r\n*2\r\n$3\r\nGET\r\n$3\r\nkey\r\n*4\r\n$5\r\nRPUSH\r\n$4\r\nlist\r\n$1\r\na\r\n$1\r\nb\r\n*4\r\n$6\r\nLRANGE\r\n$4\r\nlist\r\n$1\r\n0\r\n$2\r\n-1\r\n",
+        )?
+        pump_steps(mut server, listener_fd, mut poller, 3)?
+
+        assert recv_available_sim(client).to_str()? == "+OK\r\n$5\r\nvalue\r\n:2\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n"
+        shutdown_sim_server(mut server, listener_fd, mut poller)
+    }
+}
+
+test "integration enforces WATCH optimistic locking across concurrent TCP clients" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        Journal.None,
+    } {
+        let (server, listener_fd, poller, address) = bind_sim_server(Store.new(), 6380)?
+        let client_one = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move client_one)
+        std.sys.Net.set_nonblocking(client_one, true)?
+        let client_two = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move client_two)
+        std.sys.Net.set_nonblocking(client_two, true)?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+
+        send_all_sim(client_one, b"SET account 100\r\nWATCH account\r\nMULTI\r\nSET account 200\r\n")?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+        assert recv_available_sim(client_one).to_str()? == "+OK\r\n+OK\r\n+OK\r\n+QUEUED\r\n"
+
+        send_all_sim(client_two, b"SET account 50\r\n")?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+        assert recv_available_sim(client_two).to_str()? == "+OK\r\n"
+
+        send_all_sim(client_one, b"EXEC\r\nGET account\r\n")?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+        assert recv_available_sim(client_one).to_str()? == "*-1\r\n$2\r\n50\r\n"
+        shutdown_sim_server(mut server, listener_fd, mut poller)
+    }
+}
+
+test "integration isolates QUIT and protocol errors from healthy TCP clients" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        Journal.None,
+    } {
+        let (server, listener_fd, poller, address) = bind_sim_server(Store.new(), 6381)?
+        let quitter = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move quitter)
+        std.sys.Net.set_nonblocking(quitter, true)?
+        let malformed = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move malformed)
+        std.sys.Net.set_nonblocking(malformed, true)?
+        let healthy = std.sys.Net.connect(address, .None)?
+        defer std.sys.Net.close_quiet(move healthy)
+        std.sys.Net.set_nonblocking(healthy, true)?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+
+        send_all_sim(quitter, b"QUIT\r\nSET ghost 1\r\n")?
+        send_all_sim(malformed, b"*1\r\nnotbulk\r\n")?
+        pump_steps(mut server, listener_fd, mut poller, 3)?
+
+        assert recv_available_sim(quitter).to_str()? == "+OK\r\n"
+        assert recv_available_sim(malformed).to_str()?.starts_with("-ERR Protocol error:")
+
+        send_all_sim(healthy, b"GET ghost\r\nPING\r\n")?
+        pump_steps(mut server, listener_fd, mut poller, 2)?
+        assert recv_available_sim(healthy).to_str()? == "$-1\r\n+PONG\r\n"
+        shutdown_sim_server(mut server, listener_fd, mut poller)
+    }
+}
+
+test "integration expires keys on virtual clock and recovers AOF across server restart" {
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimNetStore(),
+        std.sim.SimDisk(),
+        std.sim.SimEnvStore(),
+        std.sim.SimHost,
+        Journal.Aof,
+    } {
+        std.sys.Fs.make_dir_all("/var")?
+        std.sim.Env.set_var(AOF_PATH_ENV, "/var/bleeds.aof")
+        std.sim.Env.advance_ns(1_000_000_000_000)
+
+        let (first_server, first_listener, first_poller, first_address) = bind_sim_server(Store.new(), 6382)?
+        {
+            let client = std.sys.Net.connect(first_address, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.set_nonblocking(client, true)?
+            pump_steps(mut first_server, first_listener, mut first_poller, 2)?
+
+            send_all_sim(client, b"SET durable alive EX 60\r\nSET short soon EX 2\r\nHSET user name Ada\r\n")?
+            pump_steps(mut first_server, first_listener, mut first_poller, 3)?
+            assert recv_available_sim(client).to_str()? == "+OK\r\n+OK\r\n:1\r\n"
+        }
+        shutdown_sim_server(mut first_server, first_listener, mut first_poller)
+
+        std.sim.Env.advance_ns(5_000_000_000)
+
+        let restored = Store.new()
+        let replay_session = ClientSession.new()
+        let frames = read_aof_commands("/var/bleeds.aof")?
+        for frame in move frames {
+            replay_aof_command(mut restored, mut replay_session, frame.arguments)
+        }
+        let (second_server, second_listener, second_poller, second_address) = bind_sim_server(move restored, 6383)?
+        {
+            let client = std.sys.Net.connect(second_address, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.set_nonblocking(client, true)?
+            pump_steps(mut second_server, second_listener, mut second_poller, 2)?
+
+            send_all_sim(client, b"GET durable\r\nGET short\r\nHGET user name\r\n")?
+            pump_steps(mut second_server, second_listener, mut second_poller, 3)?
+            assert recv_available_sim(client).to_str()? == "$5\r\nalive\r\n$-1\r\n$3\r\nAda\r\n"
+        }
+        shutdown_sim_server(mut second_server, second_listener, mut second_poller)
+    }
+}

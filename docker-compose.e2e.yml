@@ -1,0 +1,26 @@
+services:
+  bleeds-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      - HOST=0.0.0.0
+      - PORT=6379
+      - BLEEDS_AOF_PATH=/data/bleeds.aof
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
+      start_period: 1s
+
+  test-runner-e2e:
+    build:
+      context: .
+      dockerfile: Dockerfile.e2e
+    depends_on:
+      bleeds-server:
+        condition: service_healthy
+    environment:
+      - REDIS_HOST=bleeds-server
+      - REDIS_PORT=6379

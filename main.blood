@@ -1,0 +1,76 @@
+/// Thin CLI entrypoint wiring environment config, AOF replay, and Blood service layers.
+namespace bleeds
+
+/// Parses TCP port from `PORT` environment variable (defaults to Redis standard port `6379`).
+priv fn configured_port() -> Option<Port> needs { std.sys.Env } {
+    let text = std.sys.Env.var("PORT") ?? "6379"
+    let raw = std.num.parse_u64(text) catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    }
+    if raw > 65535 {
+        return .None
+    }
+    Port.check(raw.to_u16())
+}
+
+/// Parses bind host from `HOST` environment variable (`127.0.0.1` default, `0.0.0.0` supported).
+priv fn configured_host() -> u32 needs { std.sys.Env } {
+    let host = std.sys.Env.var("HOST") ?? "127.0.0.1"
+    if host == "0.0.0.0" {
+        ANY_IPV4
+    } else {
+        LOOPBACK_IPV4
+    }
+}
+
+/// Replays any persisted AOF file into `store` on startup before accepting client traffic.
+priv fn replay_startup_aof(mut store: Store, path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let commands = read_aof_commands(path)?
+    let replay_session = ClientSession.new()
+    for command in move commands {
+        replay_aof_command(mut store, mut replay_session, command.arguments)
+    }
+}
+
+/// Starts the Bleeds Redis-compatible server.
+/// Configuration via environment variables:
+/// - `PORT`: TCP port (1..=65535, default `6379`)
+/// - `HOST`: `127.0.0.1` (default) or `0.0.0.0`
+/// - `BLEEDS_AOF_PATH`: optional path to append-only persistence file
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let .Some(port) = configured_port() else {
+        std.sys.Stdio.eprintln("bleeds: PORT must be between 1 and 65535")
+        return 1
+    }
+    let host = configured_host()
+    let store = Store.new()
+    let aof_path = std.sys.Env.var(AOF_PATH_ENV) ?? ""
+    if !aof_path.is_empty() {
+        let replay_ok = try {
+            replay_startup_aof(mut store, aof_path)?
+            true
+        } catch {
+            error => {
+                std.sys.Stdio.eprintln("bleeds: failed to replay AOF '$aof_path': $error")
+                false
+            },
+        }
+        if !replay_ok {
+            return 1
+        }
+        provide { Journal.Aof } {
+            serve(move store, host, port) catch {
+                error => std.sys.Stdio.eprintln("bleeds: server stopped: $error"),
+            }
+        }
+        1
+    } else {
+        provide { Journal.None } {
+            serve(move store, host, port) catch {
+                error => std.sys.Stdio.eprintln("bleeds: server stopped: $error"),
+            }
+        }
+        1
+    }
+}

@@ -1,0 +1,88 @@
+/// Unit and contract tests for RESP2 streaming codec, glob matching, and slice bounds.
+namespace bleeds
+
+test "normalize_inclusive_range and normalize_getrange_bounds enforce Redis slicing bounds" {
+    let empty = normalize_inclusive_range(0, -1, 0)
+    assert empty.is_empty
+
+    let full = normalize_inclusive_range(0, -1, 5)
+    assert !full.is_empty && full.start == 0 && full.stop == 4
+
+    let tail = normalize_inclusive_range(-2, 10, 5)
+    assert !tail.is_empty && tail.start == 3 && tail.stop == 4
+
+    assert normalize_inclusive_range(4, 2, 5).is_empty
+
+    let getrange_zero = normalize_getrange_bounds(0, -100, 11)
+    assert !getrange_zero.is_empty && getrange_zero.start == 0 && getrange_zero.stop == 0
+    assert normalize_getrange_bounds(-100, -101, 11).is_empty
+}
+
+test "decode_command parses multibulk and pipelined binary-safe frames" {
+    let wire = b"*1\r\n$4\r\nPING\r\n*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$5\r\nval\x00x\r\n"
+    let first = decode_command(wire)
+    assert first is .Complete { .. }
+    let consumed_first: u64 = match move first {
+        .Complete { command, consumed } => {
+            assert command.arguments.len() == 1
+            assert command.arguments[0].view_of().eq(b"PING")
+            consumed
+        },
+        _ => 0,
+    }
+    assert consumed_first == 14
+
+    match decode_command(wire[consumed_first..wire.len()]) {
+        .Complete { command, consumed } => {
+            assert command.arguments.len() == 3
+            assert command.arguments[2].view_of().eq(b"val\x00x")
+            assert consumed_first + consumed == wire.len()
+        },
+        _ => assert false,
+    }
+}
+
+test "decode_command parses quoted inline commands and skips blank lines" {
+    assert decode_command(b"\r\n") is .Ignored { consumed: 2 }
+
+    match decode_command(b"SET \"my key\" 'hello world'\r\n") {
+        .Complete { command, consumed } => {
+            assert consumed == 28
+            assert command.arguments.len() == 3
+            assert command.arguments[1].view_of().eq(b"my key")
+            assert command.arguments[2].view_of().eq(b"hello world")
+        },
+        _ => assert false,
+    }
+}
+
+test "decode_command rejects malformed protocol frames and keeps partial frames incomplete" {
+    assert decode_command(b"*2\r\n$3\r\nGET\r\n") is .Incomplete
+    assert decode_command(b"*1\r\nfoo\r\n") is .ProtocolError(_)
+    assert decode_command(b"*1\r\n$-5\r\n") is .ProtocolError(_)
+    assert decode_command(b"SET k v\x00\r\n") is .ProtocolError(_)
+    assert decode_command(b"SET \"unterminated\r\n") is .ProtocolError(_)
+}
+
+test "encode_reply serializes every RESP2 reply variant" {
+    let output = std.bytes.Bytes.new()
+    encode_reply(mut output, .SimpleString("PONG"))
+    encode_reply(mut output, .Error("ERR boom"))
+    encode_reply(mut output, .Integer(-42))
+    encode_reply(mut output, .BulkString("hi"))
+    encode_reply(mut output, .NullBulk)
+    encode_reply(mut output, .NullArray)
+    encode_reply(mut output, .Array([.Integer(1), .BulkBytes(b"ok")]))
+    assert output.to_str()? == "+PONG\r\n-ERR boom\r\n:-42\r\n$2\r\nhi\r\n$-1\r\n*-1\r\n*2\r\n:1\r\n$2\r\nok\r\n"
+}
+
+test "matches_glob supports wildcards, character classes, and escapes" {
+    assert matches_glob(b"h?llo", b"hello")
+    assert matches_glob(b"h*llo", b"heeeeello")
+    assert matches_glob(b"h[ae]llo", b"hallo")
+    assert !matches_glob(b"h[ae]llo", b"hillo")
+    assert matches_glob(b"h[^e]llo", b"hallo")
+    assert matches_glob(b"h[a-c]llo", b"hbllo")
+    assert matches_glob(b"a\\*b", b"a*b")
+    assert !matches_glob(b"a\\*b", b"axxb")
+}

@@ -1,0 +1,88 @@
+/// Unit tests for command routing, arity/syntax validation, DB isolation, and transactions.
+namespace bleeds
+
+priv fn run_command(
+    mut store: Store,
+    mut session: ClientSession,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } {
+    dispatch_command(mut store, mut session, Command { arguments: arguments.to_vec() })
+}
+
+test "command routing handles case-insensitivity, arity errors, unknown commands, and QUIT" {
+    provide { std.sys.Clock.Test, Journal.None } {
+        let store = Store.new()
+        let session = ClientSession.new()
+
+        let ping = run_command(mut store, mut session, [b"pInG"])
+        assert !ping.should_close
+        assert ping.reply is .SimpleString("PONG")
+
+        assert run_command(mut store, mut session, [b"GET"]).reply is .Error(_)
+        assert run_command(mut store, mut session, [b"NO_SUCH_CMD"]).reply is .Error(_)
+
+        let quit = run_command(mut store, mut session, [b"qUiT"])
+        assert quit.should_close
+        assert quit.reply is .SimpleString("OK")
+    }
+}
+
+test "SELECT isolates logical databases and SWAPDB exchanges them" {
+    provide { std.sys.Clock.Test, Journal.None } {
+        let store = Store.new()
+        let session = ClientSession.new()
+
+        let _ = run_command(mut store, mut session, [b"SET", b"env", b"db0"])
+        assert run_command(mut store, mut session, [b"SELECT", b"2"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"GET", b"env"]).reply is .NullBulk
+        let _ = run_command(mut store, mut session, [b"SET", b"env", b"db2"])
+
+        assert run_command(mut store, mut session, [b"SWAPDB", b"0", b"2"]).reply is .SimpleString("OK")
+        match run_command(mut store, mut session, [b"GET", b"env"]).reply {
+            .BulkBytes(bytes) => assert bytes.view_of().eq(b"db0"),
+            _ => assert false,
+        }
+    }
+}
+
+test "EXPIRE rejects conflicting option flags and enforces NX, XX, GT, and LT" {
+    provide { std.sys.Clock.Test, Journal.None } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100_000_000_000 })
+        let store = Store.new()
+        let session = ClientSession.new()
+
+        let _ = run_command(mut store, mut session, [b"SET", b"key", b"value"])
+        assert run_command(mut store, mut session, [b"EXPIRE", b"key", b"10", b"NX", b"GT"]).reply is .Error(_)
+        assert run_command(mut store, mut session, [b"EXPIRE", b"key", b"10", b"GT", b"LT"]).reply is .Error(_)
+        assert run_command(mut store, mut session, [b"EXPIRE", b"key", b"10", b"XX"]).reply is .Integer(0)
+        assert run_command(mut store, mut session, [b"EXPIRE", b"key", b"10", b"NX"]).reply is .Integer(1)
+        assert run_command(mut store, mut session, [b"EXPIRE", b"key", b"5", b"GT"]).reply is .Integer(0)
+        assert run_command(mut store, mut session, [b"EXPIRE", b"key", b"20", b"GT"]).reply is .Integer(1)
+    }
+}
+
+test "MULTI, EXEC, DISCARD, and WATCH enforce transaction semantics" {
+    provide { std.sys.Clock.Test, Journal.None } {
+        let store = Store.new()
+        let session = ClientSession.new()
+
+        assert run_command(mut store, mut session, [b"MULTI"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"SET", b"alpha", b"1"]).reply is .SimpleString("QUEUED")
+        assert run_command(mut store, mut session, [b"DISCARD"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"GET", b"alpha"]).reply is .NullBulk
+
+        assert run_command(mut store, mut session, [b"MULTI"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"SET", b"alpha", b"2"]).reply is .SimpleString("QUEUED")
+        assert run_command(mut store, mut session, [b"UNKNOWN_CMD"]).reply is .Error(_)
+        assert run_command(mut store, mut session, [b"EXEC"]).reply is .Error(_)
+        assert run_command(mut store, mut session, [b"GET", b"alpha"]).reply is .NullBulk
+        assert run_command(mut store, mut session, [b"PING"]).reply is .SimpleString("PONG")
+
+        let _ = run_command(mut store, mut session, [b"SET", b"watched", b"1"])
+        let _ = run_command(mut store, mut session, [b"WATCH", b"watched"])
+        let _ = run_command(mut store, mut session, [b"SET", b"watched", b"2"])
+        let _ = run_command(mut store, mut session, [b"MULTI"])
+        let _ = run_command(mut store, mut session, [b"GET", b"watched"])
+        assert run_command(mut store, mut session, [b"EXEC"]).reply is .NullArray
+    }
+}

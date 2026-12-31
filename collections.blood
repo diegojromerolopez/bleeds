@@ -1,0 +1,1189 @@
+/// Collection data structure operations: Lists, Hashes, Sets, and Sorted Sets (ZSets).
+namespace bleeds
+
+// ---------------------------------------------------------------------------
+// Internal helpers for extracting and re-storing entries while preserving TTL
+// ---------------------------------------------------------------------------
+
+priv fn take_list(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Option<(Vec<Vec<u8>>, Option<i64>)> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    if !(store.databases[database].entries.values_view()[index].value is .List(_)) {
+        fail Error.WrongType
+    }
+    let .Some(entry) = store.databases[database].entries.remove(key.to_vec()) else {
+        return .None
+    }
+    match move entry.value {
+        .List(items) => .Some((move items, entry.expire_at_ms)),
+        _ => fail Error.WrongType,
+    }
+}
+
+priv fn put_list(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    move items: Vec<Vec<u8>>,
+    expire_at_ms: Option<i64>,
+) {
+    if items.len() == 0 {
+        let _ = store.databases[database].entries.remove(key.to_vec())
+    } else {
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .List(move items), expire_at_ms: expire_at_ms },
+        )
+    }
+    touch_revision(mut store, database, key)
+}
+
+priv fn take_hash(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Option<(Map<Vec<u8>, Vec<u8>>, Option<i64>)> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    if !(store.databases[database].entries.values_view()[index].value is .Hash(_)) {
+        fail Error.WrongType
+    }
+    let .Some(entry) = store.databases[database].entries.remove(key.to_vec()) else {
+        return .None
+    }
+    match move entry.value {
+        .Hash(fields) => .Some((move fields, entry.expire_at_ms)),
+        _ => fail Error.WrongType,
+    }
+}
+
+priv fn put_hash(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    move fields: Map<Vec<u8>, Vec<u8>>,
+    expire_at_ms: Option<i64>,
+) {
+    if fields.len() == 0 {
+        let _ = store.databases[database].entries.remove(key.to_vec())
+    } else {
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .Hash(move fields), expire_at_ms: expire_at_ms },
+        )
+    }
+    touch_revision(mut store, database, key)
+}
+
+priv fn take_set(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Option<(Map<Vec<u8>, bool>, Option<i64>)> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    if !(store.databases[database].entries.values_view()[index].value is .Set(_)) {
+        fail Error.WrongType
+    }
+    let .Some(entry) = store.databases[database].entries.remove(key.to_vec()) else {
+        return .None
+    }
+    match move entry.value {
+        .Set(members) => .Some((move members, entry.expire_at_ms)),
+        _ => fail Error.WrongType,
+    }
+}
+
+priv fn put_set(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    move members: Map<Vec<u8>, bool>,
+    expire_at_ms: Option<i64>,
+) {
+    if members.len() == 0 {
+        let _ = store.databases[database].entries.remove(key.to_vec())
+    } else {
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .Set(move members), expire_at_ms: expire_at_ms },
+        )
+    }
+    touch_revision(mut store, database, key)
+}
+
+priv fn take_zset(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Option<(Map<Vec<u8>, f64>, Option<i64>)> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    if !(store.databases[database].entries.values_view()[index].value is .ZSet(_)) {
+        fail Error.WrongType
+    }
+    let .Some(entry) = store.databases[database].entries.remove(key.to_vec()) else {
+        return .None
+    }
+    match move entry.value {
+        .ZSet(scores) => .Some((move scores, entry.expire_at_ms)),
+        _ => fail Error.WrongType,
+    }
+}
+
+priv fn put_zset(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    move scores: Map<Vec<u8>, f64>,
+    expire_at_ms: Option<i64>,
+) {
+    if scores.len() == 0 {
+        let _ = store.databases[database].entries.remove(key.to_vec())
+    } else {
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .ZSet(move scores), expire_at_ms: expire_at_ms },
+        )
+    }
+    touch_revision(mut store, database, key)
+}
+
+// ---------------------------------------------------------------------------
+// List Operations
+// ---------------------------------------------------------------------------
+
+/// Which end of a Redis list an operation targets.
+@derive(Copy, Eq, Show)
+pub enum ListSide {
+    Left
+    Right
+}
+
+/// Options controlling `LPUSH`/`RPUSH`/`LPUSHX`/`RPUSHX`.
+@derive(Copy, Eq)
+pub struct ListPushOptions {
+    pub side: ListSide
+    pub only_if_exists: bool = false
+}
+
+/// Pushes `values` onto the configured end of a list.
+pub fn list_push(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    values: [Vec<u8>],
+    options: ListPushOptions,
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let loaded = take_list(mut store, database, key)?
+    let (items, expire_at) = match move loaded {
+        .Some(pair) => pair,
+        .None => {
+            if options.only_if_exists {
+                return 0
+            }
+            (Vec.new<Vec<u8>>(), Option<i64>.None)
+        },
+    }
+    if options.side is .Left {
+        let prefix: Vec<Vec<u8>> = Vec.with_capacity(values.len() + items.len())
+        let count = values.len()
+        for index in 0..count {
+            prefix.push(values[count - 1 - index].clone())
+        }
+        Vec.append_move(mut prefix, move items)
+        let new_len = prefix.len().to_i64()
+        put_list(mut store, database, key, move prefix, expire_at)
+        new_len
+    } else {
+        for value in values {
+            items.push(value.clone())
+        }
+        let new_len = items.len().to_i64()
+        put_list(mut store, database, key, move items, expire_at)
+        new_len
+    }
+}
+
+/// Pops up to `count` items from `side` of a list.
+pub fn list_pop(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    side: ListSide,
+    count: u64,
+) -> Option<Vec<Vec<u8>>> needs { std.sys.Clock } fails { Error } {
+    let .Some((items, expire_at)) = take_list(mut store, database, key)? else {
+        return .None
+    }
+    let total = items.len()
+    let take_count = std.num.min(count, total)
+    let popped: Vec<Vec<u8>> = Vec.with_capacity(take_count)
+    if side is .Left {
+        for index in 0..take_count {
+            popped.push(items[index].clone())
+        }
+        let remaining: Vec<Vec<u8>> = [items[index].clone() for index in take_count..total]
+        put_list(mut store, database, key, move remaining, expire_at)
+    } else {
+        for _ in 0..take_count {
+            if (try items.pop()).ok() is .Some(element) {
+                popped.push(move element)
+            }
+        }
+        put_list(mut store, database, key, move items, expire_at)
+    }
+    .Some(move popped)
+}
+
+/// Returns the length of a list (`0` if absent).
+pub fn list_len(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return 0
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return 0
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .List(items) => items.len().to_i64(),
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Returns elements in inclusive Redis range `[raw_start, raw_stop]`.
+pub fn list_range(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    raw_start: i64,
+    raw_stop: i64,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return []
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return []
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .List(items) => {
+            let range = normalize_inclusive_range(raw_start, raw_stop, items.len())
+            if range.is_empty {
+                return []
+            }
+            [items[pos].clone() for pos in range.start..=range.stop]
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Returns the element at signed `raw_index`, or `.None` if out of bounds or key absent.
+pub fn list_index(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    raw_index: i64,
+) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .List(items) => {
+            let length = items.len().to_i64()
+            let position = if raw_index < 0 { length + raw_index } else { raw_index }
+            if position < 0 || position >= length {
+                .None
+            } else {
+                .Some(items[position.to_u64()].clone())
+            }
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Sets the element at signed `raw_index` in an existing list.
+pub fn list_set(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    raw_index: i64,
+    move value: Vec<u8>,
+) needs { std.sys.Clock } fails { Error } {
+    let .Some((items, expire_at)) = take_list(mut store, database, key)? else {
+        fail Error.NoSuchKey
+    }
+    let length = items.len().to_i64()
+    let position = if raw_index < 0 { length + raw_index } else { raw_index }
+    if position < 0 || position >= length {
+        put_list(mut store, database, key, move items, expire_at)
+        fail Error.IndexOutOfRange
+    }
+    items[position.to_u64()] = move value
+    put_list(mut store, database, key, move items, expire_at)
+}
+
+/// Trims a list to keep only elements in inclusive range `[raw_start, raw_stop]`.
+pub fn list_trim(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    raw_start: i64,
+    raw_stop: i64,
+) needs { std.sys.Clock } fails { Error } {
+    let .Some((items, expire_at)) = take_list(mut store, database, key)? else {
+        return
+    }
+    let range = normalize_inclusive_range(raw_start, raw_stop, items.len())
+    if range.is_empty {
+        return
+    }
+    let kept: Vec<Vec<u8>> = [items[pos].clone() for pos in range.start..=range.stop]
+    put_list(mut store, database, key, move kept, expire_at)
+}
+
+/// Removes up to `|count|` occurrences of `element` (`count > 0` head-to-tail, `< 0` tail-to-head, `0` all).
+pub fn list_rem(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    count: i64,
+    element: [u8],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some((items, expire_at)) = take_list(mut store, database, key)? else {
+        return 0
+    }
+    let total = items.len()
+    let max_remove: u64 = if count == 0 { total } else { count.unsigned_abs() }
+    let removed: u64 = 0
+    let kept: Vec<Vec<u8>> = Vec.with_capacity(total)
+    if count >= 0 {
+        for index in 0..total {
+            if removed < max_remove && items[index].view_of().eq(element) {
+                removed += 1
+            } else {
+                kept.push(items[index].clone())
+            }
+        }
+    } else {
+        let reverse_kept: Vec<Vec<u8>> = Vec.with_capacity(total)
+        for step in 0..total {
+            let index = total - 1 - step
+            if removed < max_remove && items[index].view_of().eq(element) {
+                removed += 1
+            } else {
+                reverse_kept.push(items[index].clone())
+            }
+        }
+        let reverse_len = reverse_kept.len()
+        for step in 0..reverse_len {
+            kept.push(reverse_kept[reverse_len - 1 - step].clone())
+        }
+    }
+    put_list(mut store, database, key, move kept, expire_at)
+    removed.to_i64()
+}
+
+/// Placement relative to a pivot in `LINSERT`.
+@derive(Copy, Eq, Show)
+pub enum InsertPlacement {
+    Before
+    After
+}
+
+/// Inserts `element` before or after the first occurrence of `pivot`.
+/// Returns new list length, `0` if key missing, or `-1` if pivot not found.
+pub fn list_insert(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    placement: InsertPlacement,
+    pivot: [u8],
+    move element: Vec<u8>,
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some((items, expire_at)) = take_list(mut store, database, key)? else {
+        return 0
+    }
+    let found: Option<u64> = loop (index: u64 = 0) {
+        if index >= items.len() { break .None }
+        if items[index].view_of().eq(pivot) { break .Some(index) }
+        continue(index + 1)
+    }
+    let .Some(pivot_index) = found else {
+        put_list(mut store, database, key, move items, expire_at)
+        return -1
+    }
+    let insert_at = if placement is .Before { pivot_index } else { pivot_index + 1 }
+    let updated: Vec<Vec<u8>> = Vec.with_capacity(items.len() + 1)
+    for index in 0..insert_at {
+        updated.push(items[index].clone())
+    }
+    updated.push(move element)
+    for index in insert_at..items.len() {
+        updated.push(items[index].clone())
+    }
+    let new_len = updated.len().to_i64()
+    put_list(mut store, database, key, move updated, expire_at)
+    new_len
+}
+
+/// Finds matching indices of `element` in a list (supporting `RANK`, `COUNT`, `MAXLEN`).
+pub fn list_pos(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    element: [u8],
+    rank: i64,
+    max_matches: u64,
+    max_comparisons: u64,
+) -> Vec<i64> needs { std.sys.Clock } fails { Error }
+    requires rank != 0
+{
+    if !ensure_live(mut store, database, key) {
+        return []
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return []
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .List(items) => {
+            let total = items.len()
+            let results: Vec<i64> = []
+            let forward = rank > 0
+            let skip_target: u64 = rank.unsigned_abs() - 1
+            let skipped: u64 = 0
+            let compared: u64 = 0
+            for step in 0..total {
+                if max_comparisons > 0 && compared >= max_comparisons {
+                    break
+                }
+                let position = if forward { step } else { total - 1 - step }
+                compared += 1
+                if items[position].view_of().eq(element) {
+                    if skipped < skip_target {
+                        skipped += 1
+                    } else {
+                        results.push(position.to_i64())
+                        if max_matches > 0 && results.len() >= max_matches {
+                            break
+                        }
+                    }
+                }
+            }
+            results
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Atomically pops from `source` (`source_side`) and pushes to `destination` (`destination_side`).
+pub fn list_move(
+    mut store: Store,
+    database: DbIndex,
+    source: [u8],
+    destination: [u8],
+    source_side: ListSide,
+    destination_side: ListSide,
+) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if ensure_live(mut store, database, destination) {
+        if store.databases[database].entries.index_of_slice_opt(destination) is .Some(index) {
+            if !(store.databases[database].entries.values_view()[index].value is .List(_)) {
+                fail Error.WrongType
+            }
+        }
+    }
+    let .Some(popped) = list_pop(mut store, database, source, source_side, 1)? else {
+        return .None
+    }
+    if popped.len() == 0 {
+        return .None
+    }
+    let moved = popped[0].clone()
+    let single_item: Vec<Vec<u8>> = [moved.clone()]
+    let _ = list_push(
+        mut store,
+        database,
+        destination,
+        single_item,
+        ListPushOptions { side: destination_side, only_if_exists: false },
+    )?
+    .Some(move moved)
+}
+
+// ---------------------------------------------------------------------------
+// Hash Operations
+// ---------------------------------------------------------------------------
+
+/// Projection for reading a Redis hash (`HKEYS`, `HVALS`, `HGETALL`).
+@derive(Copy, Eq, Show)
+pub enum HashProjection {
+    KeysOnly
+    ValuesOnly
+    KeysAndValues
+}
+
+/// Sets one or more field/value pairs in a hash; returns count of newly created fields.
+pub fn hash_set(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    pairs: [(Vec<u8>, Vec<u8>)],
+    only_if_absent: bool,
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let loaded = take_hash(mut store, database, key)?
+    let (fields, expire_at) = match move loaded {
+        .Some(pair) => pair,
+        .None => (Map.new<Vec<u8>, Vec<u8>>(), Option<i64>.None),
+    }
+    let added: i64 = 0
+    for index in 0..pairs.len() {
+        let field = pairs[index].0.clone()
+        let value = pairs[index].1.clone()
+        let existed = fields.contains(field)
+        if only_if_absent && existed {
+            continue
+        }
+        if !existed {
+            added += 1
+        }
+        fields.insert(move field, move value)
+    }
+    put_hash(mut store, database, key, move fields, expire_at)
+    added
+}
+
+/// Gets a single field from a hash.
+pub fn hash_get(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    field: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .Hash(fields) => match fields.index_of_slice_opt(field) {
+            .Some(field_index) => .Some(fields.values_view()[field_index].clone()),
+            .None => .None,
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Deletes one or more fields from a hash, returning count of removed fields.
+pub fn hash_del(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    field_names: [Vec<u8>],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some((fields, expire_at)) = take_hash(mut store, database, key)? else {
+        return 0
+    }
+    let removed: i64 = 0
+    for field in field_names {
+        if fields.remove(field) is .Some(_) {
+            removed += 1
+        }
+    }
+    put_hash(mut store, database, key, move fields, expire_at)
+    removed
+}
+
+/// Returns the number of fields in a hash (`0` if absent).
+pub fn hash_len(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return 0
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return 0
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .Hash(fields) => fields.len().to_i64(),
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Returns field names, values, or interleaved pairs from a hash according to `projection`.
+pub fn hash_entries(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    projection: HashProjection,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return []
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return []
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .Hash(fields) => {
+            let output: Vec<Vec<u8>> = []
+            let keys = fields.keys_view()
+            let values = fields.values_view()
+            let include_keys = projection is .KeysOnly || projection is .KeysAndValues
+            let include_values = projection is .ValuesOnly || projection is .KeysAndValues
+            for field_index in 0..keys.len() {
+                if include_keys {
+                    output.push(keys[field_index].clone())
+                }
+                if include_values {
+                    output.push(values[field_index].clone())
+                }
+            }
+            output
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Increments an integer hash field by `delta`.
+pub fn hash_incr_by(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    field: [u8],
+    delta: i64,
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let loaded = take_hash(mut store, database, key)?
+    let (fields, expire_at) = match move loaded {
+        .Some(pair) => pair,
+        .None => (Map.new<Vec<u8>, Vec<u8>>(), Option<i64>.None),
+    }
+    let current: i64 = match fields.index_of_slice_opt(field) {
+        .Some(field_index) => parse_redis_i64(fields.values_view()[field_index]) catch {
+            error => {
+                put_hash(mut store, database, key, move fields, expire_at)
+                fail error
+            },
+        },
+        .None => 0,
+    }
+    let updated = std.i64.checked_add(current, delta) catch {
+        std.Overflow => {
+            put_hash(mut store, database, key, move fields, expire_at)
+            fail Error.IntegerOverflow
+        },
+    }
+    fields.insert(field.to_vec(), format_i64_bytes(updated))
+    put_hash(mut store, database, key, move fields, expire_at)
+    updated
+}
+
+/// Increments a float hash field by `delta`.
+pub fn hash_incr_by_float(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    field: [u8],
+    delta: f64,
+) -> Vec<u8> needs { std.sys.Clock } fails { Error } {
+    let loaded = take_hash(mut store, database, key)?
+    let (fields, expire_at) = match move loaded {
+        .Some(pair) => pair,
+        .None => (Map.new<Vec<u8>, Vec<u8>>(), Option<i64>.None),
+    }
+    let current: f64 = match fields.index_of_slice_opt(field) {
+        .Some(field_index) => parse_redis_f64(fields.values_view()[field_index], false) catch {
+            error => {
+                put_hash(mut store, database, key, move fields, expire_at)
+                fail error
+            },
+        },
+        .None => 0.0,
+    }
+    let updated = current + delta
+    if updated.is_nan() || updated.is_infinite() {
+        put_hash(mut store, database, key, move fields, expire_at)
+        fail Error.NotFloat
+    }
+    let formatted = format_redis_f64(updated)
+    fields.insert(field.to_vec(), formatted.clone())
+    put_hash(mut store, database, key, move fields, expire_at)
+    formatted
+}
+
+// ---------------------------------------------------------------------------
+// Set Operations
+// ---------------------------------------------------------------------------
+
+/// Set algebra operation kind (`SUNION`, `SINTER`, `SDIFF`).
+@derive(Copy, Eq, Show)
+pub enum SetOperation {
+    Union
+    Intersection
+    Difference
+}
+
+/// Adds `items` to a set; returns count of newly added members.
+/// Only touches the WATCH revision when at least one new member is added.
+pub fn set_add(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    items: [Vec<u8>],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let loaded = take_set(mut store, database, key)?
+    let (members, expire_at) = match move loaded {
+        .Some(pair) => pair,
+        .None => (Map.new<Vec<u8>, bool>(), Option<i64>.None),
+    }
+    let added: i64 = 0
+    for item in items {
+        if !members.contains(item) {
+            members.insert(item.clone(), true)
+            added += 1
+        }
+    }
+    if added > 0 {
+        put_set(mut store, database, key, move members, expire_at)
+    } else if members.len() > 0 {
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .Set(move members), expire_at_ms: expire_at },
+        )
+    }
+    added
+}
+
+/// Removes `items` from a set; returns count of removed members.
+pub fn set_rem(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    items: [Vec<u8>],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some((members, expire_at)) = take_set(mut store, database, key)? else {
+        return 0
+    }
+    let removed: i64 = 0
+    for item in items {
+        if members.remove(item) is .Some(_) {
+            removed += 1
+        }
+    }
+    put_set(mut store, database, key, move members, expire_at)
+    removed
+}
+
+/// Checks membership in a set.
+pub fn set_is_member(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    member: [u8],
+) -> bool needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return false
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return false
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .Set(members) => members.index_of_slice_opt(member) is .Some(_),
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Returns all members of a set.
+pub fn set_members(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return []
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return []
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .Set(members) => [member.clone() for member in members.keys_view()],
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Returns cardinality of a set.
+pub fn set_card(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return 0
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return 0
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .Set(members) => members.len().to_i64(),
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Pops up to `count` pseudo-random members from a set.
+pub fn set_pop(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    count: u64,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    let .Some((members, expire_at)) = take_set(mut store, database, key)? else {
+        return []
+    }
+    let popped: Vec<Vec<u8>> = []
+    let pool = members.keys()
+    let take_count = std.num.min(count, pool.len())
+    for _ in 0..take_count {
+        let pick = next_random_index(mut store, pool.len())
+        let member = pool.swap_remove(pick) ?? b""
+        let _ = members.remove(member)
+        popped.push(move member)
+    }
+    put_set(mut store, database, key, move members, expire_at)
+    popped
+}
+
+/// Moves `member` from `source` set to `destination` set.
+pub fn set_move(
+    mut store: Store,
+    database: DbIndex,
+    source: [u8],
+    destination: [u8],
+    member: [u8],
+) -> bool needs { std.sys.Clock } fails { Error } {
+    if ensure_live(mut store, database, destination) {
+        if store.databases[database].entries.index_of_slice_opt(destination) is .Some(index) {
+            if !(store.databases[database].entries.values_view()[index].value is .Set(_)) {
+                fail Error.WrongType
+            }
+        }
+    }
+    let single_member: Vec<Vec<u8>> = [member.to_vec()]
+    let removed = set_rem(mut store, database, source, single_member)?
+    if removed == 0 {
+        return false
+    }
+    let _ = set_add(mut store, database, destination, single_member)?
+    true
+}
+
+/// Computes set union, intersection, or difference over `keys`.
+pub fn set_algebra(
+    mut store: Store,
+    database: DbIndex,
+    keys: [Vec<u8>],
+    operation: SetOperation,
+) -> Vec<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if keys.len() == 0 {
+        return []
+    }
+    let sets: Vec<Vec<Vec<u8>>> = Vec.with_capacity(keys.len())
+    for key in keys {
+        sets.push(set_members(mut store, database, key)?)
+    }
+    match operation {
+        .Union => {
+            let accumulator: Map<Vec<u8>, bool> = Map.new()
+            for members in sets {
+                for member in members {
+                    accumulator.insert(member.clone(), true)
+                }
+            }
+            accumulator.keys()
+        },
+        .Intersection => {
+            let accumulator: Map<Vec<u8>, bool> = Map.new()
+            for member in sets[0] {
+                accumulator.insert(member.clone(), true)
+            }
+            for set_index in 1..sets.len() {
+                let other: Map<Vec<u8>, bool> = Map.new()
+                for member in sets[set_index] {
+                    other.insert(member.clone(), true)
+                }
+                accumulator.retain { member, _ => other.contains(member) }
+            }
+            accumulator.keys()
+        },
+        .Difference => {
+            let accumulator: Map<Vec<u8>, bool> = Map.new()
+            for member in sets[0] {
+                accumulator.insert(member.clone(), true)
+            }
+            for set_index in 1..sets.len() {
+                for member in sets[set_index] {
+                    let _ = accumulator.remove(member)
+                }
+            }
+            accumulator.keys()
+        },
+    }
+}
+
+/// Replaces `destination` with `members` (or deletes `destination` if empty) and returns count.
+pub fn set_store_result(
+    mut store: Store,
+    database: DbIndex,
+    destination: [u8],
+    members: [Vec<u8>],
+) -> i64 {
+    let map: Map<Vec<u8>, bool> = Map.new()
+    for member in members {
+        map.insert(member.clone(), true)
+    }
+    let count = map.len().to_i64()
+    put_set(mut store, database, destination, move map, .None)
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Sorted Set (ZSet) Operations
+// ---------------------------------------------------------------------------
+
+/// Compares two `ScoredMember`s by ascending score, breaking ties lexicographically by raw bytes.
+priv fn compare_scored_members(left: ScoredMember, right: ScoredMember) -> Ordering {
+    if left.score < right.score {
+        .Less
+    } else if left.score > right.score {
+        .Greater
+    } else {
+        left.member.cmp(right.member)
+    }
+}
+
+/// Extracts all members of a sorted set in canonical ascending `(score, member)` order.
+pub fn zset_sorted_entries(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Vec<ScoredMember> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return []
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return []
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .ZSet(scores) => {
+            let entries: Vec<ScoredMember> = Vec.with_capacity(scores.len())
+            let keys = scores.keys_view()
+            let values = scores.values_view()
+            for entry_index in 0..keys.len() {
+                entries.push(ScoredMember { member: keys[entry_index].clone(), score: values[entry_index] })
+            }
+            entries.sort_by { left, right => compare_scored_members(left, right) }
+            entries
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Valid conditional update rule for `ZADD` — makes conflicting flag combinations unrepresentable.
+@derive(Copy, Eq, Show)
+pub enum ZAddCondition {
+    Always
+    IfAbsent
+    IfPresent
+    IfGreater
+    IfLess
+    IfPresentAndGreater
+    IfPresentAndLess
+}
+
+/// Options for `ZADD`.
+@derive(Copy, Eq)
+pub struct ZAddOptions {
+    pub condition: ZAddCondition = .Always
+    pub return_changed: bool = false
+    pub increment: bool = false
+}
+
+/// Adds or updates scored members in a sorted set.
+pub fn zset_add(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    items: [ScoredMember],
+    options: ZAddOptions,
+) -> (i64, Option<f64>) needs { std.sys.Clock } fails { Error } {
+    let loaded = take_zset(mut store, database, key)?
+    let (scores, expire_at) = match move loaded {
+        .Some(pair) => pair,
+        .None => (Map.new<Vec<u8>, f64>(), Option<i64>.None),
+    }
+    let added: i64 = 0
+    let changed: i64 = 0
+    let last_increment_score: Option<f64> = .None
+    let require_present = options.condition is .IfPresent
+        || options.condition is .IfPresentAndGreater
+        || options.condition is .IfPresentAndLess
+    for index in 0..items.len() {
+        let member = items[index].member.clone()
+        let raw_score = items[index].score
+        match scores.get_cloned(member) {
+            .None => {
+                if require_present {
+                    continue
+                }
+                if raw_score.is_nan() {
+                    put_zset(mut store, database, key, move scores, expire_at)
+                    fail Error.NotFloat
+                }
+                scores.insert(move member, raw_score)
+                added += 1
+                changed += 1
+                if options.increment {
+                    last_increment_score = .Some(raw_score)
+                }
+            },
+            .Some(old_score) => {
+                if options.condition is .IfAbsent {
+                    continue
+                }
+                let new_score = if options.increment { old_score + raw_score } else { raw_score }
+                if new_score.is_nan() {
+                    put_zset(mut store, database, key, move scores, expire_at)
+                    fail Error.NotFloat
+                }
+                let allowed = match options.condition {
+                    .IfGreater | .IfPresentAndGreater => new_score > old_score,
+                    .IfLess | .IfPresentAndLess => new_score < old_score,
+                    .Always | .IfAbsent | .IfPresent => true,
+                }
+                if allowed {
+                    if new_score != old_score {
+                        scores.insert(move member, new_score)
+                        changed += 1
+                    }
+                    if options.increment {
+                        last_increment_score = .Some(new_score)
+                    }
+                }
+            },
+        }
+    }
+    put_zset(mut store, database, key, move scores, expire_at)
+    let count = if options.return_changed { changed } else { added }
+    (count, last_increment_score)
+}
+
+/// Removes `members` from a sorted set; returns number of removed members.
+pub fn zset_rem(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    members: [Vec<u8>],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some((scores, expire_at)) = take_zset(mut store, database, key)? else {
+        return 0
+    }
+    let removed: i64 = 0
+    for member in members {
+        if scores.remove(member) is .Some(_) {
+            removed += 1
+        }
+    }
+    put_zset(mut store, database, key, move scores, expire_at)
+    removed
+}
+
+/// Returns the score of `member`, or `.None` if absent.
+pub fn zset_score(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    member: [u8],
+) -> Option<f64> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .ZSet(scores) => match scores.index_of_slice_opt(member) {
+            .Some(score_index) => .Some(scores.values_view()[score_index]),
+            .None => .None,
+        },
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Returns cardinality of a sorted set.
+pub fn zset_card(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return 0
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return 0
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .ZSet(scores) => scores.len().to_i64(),
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Score bound parsed from Redis `ZRANGEBYSCORE` / `ZCOUNT` syntax (`1.5`, `(1.5`, `-inf`, `+inf`).
+@derive(Copy, Eq)
+pub struct ScoreBound {
+    pub value: f64
+    pub exclusive: bool
+}
+
+pub fn parse_score_bound(bytes: [u8]) -> ScoreBound fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.NotFloat
+    }
+    if bytes[0] == '(' {
+        let value = parse_redis_f64(bytes[1..bytes.len()], true)?
+        ScoreBound { value: value, exclusive: true }
+    } else {
+        let value = parse_redis_f64(bytes, true)?
+        ScoreBound { value: value, exclusive: false }
+    }
+}
+
+pub fn score_in_bounds(score: f64, minimum: ScoreBound, maximum: ScoreBound) -> bool {
+    let above_minimum = if minimum.exclusive { score > minimum.value } else { score >= minimum.value }
+    let below_maximum = if maximum.exclusive { score < maximum.value } else { score <= maximum.value }
+    above_minimum && below_maximum
+}

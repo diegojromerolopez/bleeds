@@ -1,0 +1,107 @@
+/// Unit tests covering main paths for Lists, Hashes, Sets, and Sorted Sets.
+namespace bleeds
+
+test "list operations cover push, pop, range, index, set, insert, rem, pos, trim, and move" {
+    provide { std.sys.Clock.Test } {
+        let store = Store.new()
+        assert list_push(mut store, 0, b"jobs", [b"b", b"c"], ListPushOptions { side: .Right })? == 2
+        assert list_push(mut store, 0, b"jobs", [b"a"], ListPushOptions { side: .Left })? == 3
+        assert list_push(mut store, 0, b"missing", [b"x"], ListPushOptions { side: .Left, only_if_exists: true })? == 0
+
+        let items = list_range(mut store, 0, b"jobs", 0, -1)?
+        assert items.len() == 3
+        assert items[0].view_of().eq(b"a") && items[2].view_of().eq(b"c")
+
+        list_set(mut store, 0, b"jobs", 1, b"B")?
+        assert (list_index(mut store, 0, b"jobs", 1)? ?? b"").view_of().eq(b"B")
+
+        assert list_insert(mut store, 0, b"jobs", .Before, b"B", b"a2")? == 4
+        assert list_pos(mut store, 0, b"jobs", b"B", 1, 1, 0)? == [2]
+        assert list_rem(mut store, 0, b"jobs", 1, b"a2")? == 1
+
+        let moved = list_move(mut store, 0, b"jobs", b"done", .Right, .Left)?
+        assert (moved ?? b"").view_of().eq(b"c")
+        assert list_len(mut store, 0, b"jobs")? == 2
+        assert list_len(mut store, 0, b"done")? == 1
+
+        list_trim(mut store, 0, b"jobs", 0, 0)?
+        assert list_len(mut store, 0, b"jobs")? == 1
+    }
+}
+
+test "hash operations cover set, get, del, projections, and numeric increments" {
+    provide { std.sys.Clock.Test } {
+        let store = Store.new()
+        assert hash_set(mut store, 0, b"user:1", [(b"name", b"Ada"), (b"visits", b"10")], false)? == 2
+        assert hash_set(mut store, 0, b"user:1", [(b"name", b"Ignored")], true)? == 0
+        assert (hash_get(mut store, 0, b"user:1", b"name")? ?? b"").view_of().eq(b"Ada")
+        assert hash_incr_by(mut store, 0, b"user:1", b"visits", 5)? == 15
+        assert hash_incr_by_float(mut store, 0, b"user:1", b"ratio", 1.25)?.view_of().eq(b"1.25")
+        assert hash_entries(mut store, 0, b"user:1", .KeysOnly)?.len() == 3
+        assert hash_entries(mut store, 0, b"user:1", .KeysAndValues)?.len() == 6
+        assert hash_del(mut store, 0, b"user:1", [b"ratio"])? == 1
+        assert hash_len(mut store, 0, b"user:1")? == 2
+    }
+}
+
+test "set operations cover add, rem, membership, move, and set algebra" {
+    provide { std.sys.Clock.Test } {
+        let store = Store.new()
+        assert set_add(mut store, 0, b"s1", [b"a", b"b", b"c"])? == 3
+        assert set_add(mut store, 0, b"s2", [b"b", b"c", b"d"])? == 3
+        assert set_is_member(mut store, 0, b"s1", b"a")?
+        assert set_algebra(mut store, 0, [b"s1", b"s2"], .Union)?.len() == 4
+        assert set_algebra(mut store, 0, [b"s1", b"s2"], .Intersection)?.len() == 2
+        assert set_algebra(mut store, 0, [b"s1", b"s2"], .Difference)?.len() == 1
+        assert set_move(mut store, 0, b"s1", b"s2", b"a")?
+        assert set_card(mut store, 0, b"s1")? == 2
+        assert set_card(mut store, 0, b"s2")? == 4
+    }
+}
+
+test "zset operations cover condition modes, ordering, and score bounds" {
+    provide { std.sys.Clock.Test } {
+        let store = Store.new()
+        let (added, _) = zset_add(
+            mut store,
+            0,
+            b"leaderboard",
+            [
+                ScoredMember { member: b"carol", score: 20.0 },
+                ScoredMember { member: b"alice", score: 10.0 },
+                ScoredMember { member: b"bob", score: 10.0 },
+            ],
+            ZAddOptions {},
+        )?
+        assert added == 3
+
+        let ordered = zset_sorted_entries(mut store, 0, b"leaderboard")?
+        assert ordered[0].member.view_of().eq(b"alice")
+        assert ordered[1].member.view_of().eq(b"bob")
+        assert ordered[2].member.view_of().eq(b"carol")
+
+        let (gt_low, _) = zset_add(
+            mut store,
+            0,
+            b"leaderboard",
+            [ScoredMember { member: b"alice", score: 5.0 }],
+            ZAddOptions { condition: .IfGreater, return_changed: true },
+        )?
+        assert gt_low == 0
+        let (gt_high, _) = zset_add(
+            mut store,
+            0,
+            b"leaderboard",
+            [ScoredMember { member: b"alice", score: 25.0 }],
+            ZAddOptions { condition: .IfGreater, return_changed: true },
+        )?
+        assert gt_high == 1
+        assert (zset_score(mut store, 0, b"leaderboard", b"alice")? ?? 0.0) == 25.0
+
+        let low = parse_score_bound(b"(10")?
+        let high = parse_score_bound(b"25")?
+        assert !score_in_bounds(10.0, low, high)
+        assert score_in_bounds(20.0, low, high)
+        assert score_in_bounds(25.0, low, high)
+    }
+}

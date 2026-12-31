@@ -1,0 +1,335 @@
+/// Non-blocking single-threaded event-driven TCP server over `std.sys.Poll` (kqueue/epoll).
+namespace bleeds
+
+/// `127.0.0.1` in host byte order.
+pub const LOOPBACK_IPV4: u32 = 2_130_706_433
+
+/// `0.0.0.0` in host byte order.
+pub const ANY_IPV4: u32 = 0
+
+/// Sentinel poll token reserved for the listening socket.
+priv const LISTENER_TOKEN: u64 = 9_223_372_036_854_775_808
+
+/// Maximum bytes read per socket readiness event.
+priv const READ_CHUNK_SIZE: u64 = 65_536
+
+/// Per-connection I/O buffers, session state, and close-after-flush flag.
+pub struct Connection {
+    pub inbox: std.bytes.Bytes
+    pub outbox: std.bytes.Bytes
+    pub session: ClientSession
+    pub close_after_flush: bool
+}
+
+pub fn Connection.new() -> Connection {
+    Connection {
+        inbox: std.bytes.Bytes.with_capacity(4096),
+        outbox: std.bytes.Bytes.with_capacity(4096),
+        session: ClientSession.new(),
+        close_after_flush: false,
+    }
+}
+
+/// Live server state holding the Redis store and active client connections keyed by descriptor.
+pub struct Server {
+    pub store: Store
+    pub connections: Map<i32, Connection>
+}
+
+pub fn Server.new(move store: Store) -> Server {
+    Server { store: move store, connections: Map.new() }
+}
+
+@derive(Copy, Eq)
+priv enum SocketStep {
+    Moved(u64)
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_from_error(error: std.sys.IoError) -> SocketStep {
+    match error.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn watch_token(mut poller: std.sys.Poller, fd: i32, raw_token: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw_token }
+    try {
+        std.sys.Poll.modify(mut poller, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError => try {
+            std.sys.Poll.register(mut poller, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError => false,
+        },
+    }
+}
+
+priv fn watch_client(mut poller: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poller, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn close_raw_fd(fd: i32) needs { std.sys.Net } {
+    let owned = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move owned)
+}
+
+priv fn read_into_inbox(fd: i32, mut inbox: std.bytes.Bytes) -> SocketStep needs { std.sys.Net } {
+    let handle = std.os.from_raw(fd)
+    let result: SocketStep = try {
+        let received = std.sys.Net.recv_upto(handle, mut inbox, READ_CHUNK_SIZE)?
+        if received == 0 { .Ended } else { .Moved(received) }
+    } catch {
+        error => step_from_error(error),
+    }
+    let _ = std.os.into_raw(move handle)
+    result
+}
+
+priv fn write_from_outbox(fd: i32, outbox: std.bytes.Bytes, from: u64) -> SocketStep needs { std.sys.Net } {
+    let handle = std.os.from_raw(fd)
+    let result: SocketStep = try {
+        .Moved(std.sys.Net.send_from(handle, outbox, from)?)
+    } catch {
+        error => step_from_error(error),
+    }
+    let _ = std.os.into_raw(move handle)
+    result
+}
+
+/// Processes all complete pipelined RESP commands currently buffered in `connection.inbox`.
+/// Stops immediately on `QUIT` or a fatal RESP protocol error (matching Redis semantics).
+priv fn process_inbox(mut store: Store, mut connection: Connection) needs { std.sys.Clock, Journal } {
+    loop {
+        if connection.close_after_flush {
+            connection.inbox.clear()
+            break
+        }
+        let decoded = decode_command(connection.inbox)
+        match move decoded {
+            .Incomplete => break,
+            .Ignored { consumed } => {
+                connection.inbox.consume(consumed)
+                continue
+            },
+            .ProtocolError(message) => {
+                encode_reply(mut connection.outbox, .Error(message))
+                connection.inbox.clear()
+                connection.close_after_flush = true
+                break
+            },
+            .Complete { command, consumed } => {
+                connection.inbox.consume(consumed)
+                let outcome = dispatch_command(mut store, mut connection.session, move command)
+                encode_reply(mut connection.outbox, outcome.reply)
+                if outcome.should_close {
+                    connection.inbox.clear()
+                    connection.close_after_flush = true
+                    break
+                }
+                continue
+            },
+        }
+    }
+}
+
+/// Flushes `connection.outbox` to `fd`; returns `false` when the connection should be closed.
+priv fn flush_outbox(mut poller: std.sys.Poller, fd: i32, mut connection: Connection) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let outcome: SocketStep = loop (sent: u64 = 0) {
+        if sent == connection.outbox.len() {
+            break .Moved(sent)
+        }
+        match write_from_outbox(fd, connection.outbox, sent) {
+            .Moved(written) => continue(sent + written),
+            .Blocked => break .Moved(sent),
+            .Ended | .Failed => break .Failed,
+        }
+    }
+    match outcome {
+        .Moved(written) => {
+            connection.outbox.consume(written)
+            if connection.outbox.len() > 0 {
+                watch_client(mut poller, fd, std.sys.Interest.of(.Writable))
+            } else if connection.close_after_flush {
+                false
+            } else {
+                watch_client(mut poller, fd, std.sys.Interest.of(.Readable))
+            }
+        },
+        .Blocked | .Ended | .Failed => false,
+    }
+}
+
+priv fn accept_pending(mut server: Server, mut poller: std.sys.Poller, listener_fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let listener = std.os.from_raw(listener_fd)
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            std.sys.IoError => .None,
+        }
+        let _ = std.os.into_raw(move listener)
+        match move accepted {
+            .None => break,
+            .Some(client_fd) => {
+                let raw = std.os.into_raw(move client_fd)
+                if watch_client(mut poller, raw, std.sys.Interest.of(.Readable)) {
+                    server.connections.insert(raw, Connection.new())
+                } else {
+                    close_raw_fd(raw)
+                }
+                continue
+            },
+        }
+    }
+}
+
+priv fn handle_client_event(
+    mut server: Server,
+    mut poller: std.sys.Poller,
+    fd: i32,
+    readable: bool,
+    writable: bool,
+    dead: bool,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } {
+    let .Some(connection) = server.connections.remove(fd) else { return }
+    let keep_open = if dead && !readable {
+        false
+    } else if writable && connection.outbox.len() > 0 {
+        flush_outbox(mut poller, fd, mut connection)
+    } else if readable {
+        match read_into_inbox(fd, mut connection.inbox) {
+            .Moved(_) => {
+                process_inbox(mut server.store, mut connection)
+                flush_outbox(mut poller, fd, mut connection)
+            },
+            .Blocked => {
+                let interest = if connection.outbox.len() > 0 {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                watch_client(mut poller, fd, interest)
+            },
+            .Ended | .Failed => false,
+        }
+    } else {
+        true
+    }
+    if keep_open {
+        server.connections.insert(fd, move connection)
+    } else {
+        std.sys.Poll.deregister(mut poller, fd) ?? ()
+        close_raw_fd(fd)
+    }
+}
+
+/// Registers `listener_fd` on `poller` so the server begins accepting connections.
+pub fn register_listener(mut poller: std.sys.Poller, listener_fd: i32) -> bool needs { std.sys.Poll } {
+    watch_token(mut poller, listener_fd, LISTENER_TOKEN, std.sys.Interest.of(.Readable))
+}
+
+/// Processes one readiness wait cycle on `poller`, accepting new sockets, handling client I/O,
+/// and running an active expiration sweep.
+pub fn step_once(
+    mut server: Server,
+    listener_fd: i32,
+    mut poller: std.sys.Poller,
+    mut events: Vec<std.sys.PollEvent>,
+    timeout_ns: Option<u64>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } fails { std.sys.IoError } {
+    let _ = std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
+    active_expire_cycle(mut server.store)
+    for index in 0..events.len() {
+        let event = events[index]
+        if event.token.raw == LISTENER_TOKEN {
+            accept_pending(mut server, mut poller, listener_fd)
+        } else {
+            let client_fd = (event.token.raw - 1).to_i32()
+            handle_client_event(
+                mut server,
+                mut poller,
+                client_fd,
+                event.readable,
+                event.writable,
+                event.hangup || event.error,
+            )
+        }
+    }
+}
+
+/// Closes all open client connections tracked in `server`.
+pub fn close_all_clients(mut server: Server, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net } {
+    let descriptors = server.connections.keys()
+    for fd in descriptors {
+        let _ = server.connections.remove(fd)
+        std.sys.Poll.deregister(mut poller, fd) ?? ()
+        close_raw_fd(fd)
+    }
+}
+
+/// Runs the event loop on an already-bound non-blocking `listener_fd` using `store`.
+priv fn run_event_loop(
+    move store: Store,
+    listener_fd: i32,
+    mut poller: std.sys.Poller,
+) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } {
+    let server = Server.new(move store)
+    if !register_listener(mut poller, listener_fd) {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let expire_tick_ns: Option<u64> = .Some(100_000_000)
+    loop {
+        let loop_error: Option<std.sys.IoError> = try {
+            step_once(mut server, listener_fd, mut poller, mut events, expire_tick_ns)?
+            .None
+        } catch {
+            error => .Some(error),
+        }
+        match loop_error {
+            .Some(error) => {
+                close_all_clients(mut server, mut poller)
+                break error
+            },
+            .None => continue,
+        }
+    }
+}
+
+/// Listens on `ipv4_bits:port` and serves Redis RESP2 clients until an unrecoverable poll error occurs.
+pub fn serve(
+    move store: Store,
+    ipv4_bits: u32,
+    port: Port,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Journal } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ipv4_bits), port)
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { reuse_addr: true, backlog: 512 })?
+    let nonblock_error: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    let raw_listener = std.os.into_raw(move listener)
+    if nonblock_error is .Some(error) {
+        close_raw_fd(raw_listener)
+        fail error
+    }
+    let poller = std.sys.Poll.open() catch {
+        error => {
+            close_raw_fd(raw_listener)
+            fail error
+        },
+    }
+    let stopped = run_event_loop(move store, raw_listener, mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+    close_raw_fd(raw_listener)
+    fail stopped
+}

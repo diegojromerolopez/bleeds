@@ -1,0 +1,15 @@
+# syntax=docker/dockerfile:1
+
+FROM python:3.13-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    redis-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir "redis>=5.0,<8.0"
+
+WORKDIR /app
+COPY tests/e2e ./tests/e2e
+RUN chmod +x ./tests/e2e/run_e2e.sh
+
+ENTRYPOINT ["./tests/e2e/run_e2e.sh"]

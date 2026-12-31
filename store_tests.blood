@@ -1,0 +1,46 @@
+/// Deterministic unit tests for Store, expiration via `Clock.Test`, and overflow guards.
+namespace bleeds
+
+test "string SET options and deterministic expiration work with Clock.Test" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10_000_000_000 })
+        let store = Store.new()
+        let initial = SetOptions { expire_at_ms: .Some(current_time_ms() + 5_000) }
+        assert set_string(mut store, 0, b"session", b"abc", initial)?.applied
+        assert ttl_seconds(mut store, 0, b"session") == 5
+
+        assert !set_string(mut store, 0, b"session", b"xyz", SetOptions { existence: .OnlyAbsent })?.applied
+
+        let keep = set_string(mut store, 0, b"session", b"updated", SetOptions { keep_ttl: true, return_old: true })?
+        assert keep.applied
+        assert keep.previous_value is .Some(_)
+        assert ttl_seconds(mut store, 0, b"session") == 5
+
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 6_000_000_000 })
+        assert get_string(mut store, 0, b"session")? is .None
+        assert ttl_seconds(mut store, 0, b"session") == -2
+    }
+}
+
+test "increment_by detects 64-bit overflow and preserves TTL" {
+    provide { std.sys.Clock.Test } {
+        let store = Store.new()
+        let _ = set_string(mut store, 0, b"counter", b"9223372036854775807", SetOptions { expire_at_ms: .Some(50_000) })?
+        let overflowed = try {
+            let _ = increment_by(mut store, 0, b"counter", 1)?
+            false
+        } catch {
+            Error.IntegerOverflow => true,
+            _ => ?,
+        }
+        assert overflowed
+        assert pttl_ms(mut store, 0, b"counter") == 50_000
+    }
+}
+
+test "Error implements Show with canonical Redis wire messages" {
+    let wrong_type = Error.WrongType
+    let overflow = Error.IntegerOverflow
+    assert "$wrong_type" == "WRONGTYPE Operation against a key holding the wrong kind of value"
+    assert "$overflow" == "ERR increment or decrement would overflow"
+}

@@ -1,0 +1,105 @@
+/// Append-only persistence abstraction via Blood's service/layer dependency injection.
+/// Callers depend only on `Journal`; tests inject `Journal.None` or `Journal.Aof` with `MemFs`.
+namespace bleeds
+
+/// Environment variable selecting the AOF file path when using `Journal.Aof`.
+pub const AOF_PATH_ENV: str = "BLEEDS_AOF_PATH"
+
+/// Abstract mutation journal service (Dependency Inversion via Blood typed effects).
+pub service Journal default Journal.None {
+    /// Persists a single mutating command targeting `database_index`.
+    fn record(database_index: DbIndex, arguments: [Vec<u8>]) fails { std.sys.IoError };
+    /// Truncates the journal (e.g. on `FLUSHALL`).
+    fn truncate() fails { std.sys.IoError };
+}
+
+/// Zero-overhead in-memory default layer used when persistence is disabled and in unit tests.
+pub layer Journal.None: Journal {
+    fn record(_database_index: DbIndex, _arguments: [Vec<u8>]) fails { std.sys.IoError } {}
+    fn truncate() fails { std.sys.IoError } {}
+}
+
+/// Encodes a command argument list as a RESP2 multibulk array frame for binary-safe AOF storage.
+priv fn encode_command_frame(mut output: std.bytes.Bytes, arguments: [Vec<u8>])
+    requires arguments.len() > 0
+{
+    output.push_byte('*')
+    output.push_u64(arguments.len())
+    output.push_str("\r\n")
+    for argument in arguments {
+        output.push_byte('$')
+        output.push_u64(argument.len())
+        output.push_str("\r\n")
+        output.push_bytes(argument)
+        output.push_str("\r\n")
+    }
+}
+
+/// Encodes a `SELECT <db>` frame (when non-zero) followed by the command frame into `output`.
+priv fn encode_journal_entry(
+    mut output: std.bytes.Bytes,
+    database_index: DbIndex,
+    arguments: [Vec<u8>],
+)
+    requires arguments.len() > 0
+{
+    if database_index > 0 {
+        let database_text = ""
+        database_text.push_u64(database_index)
+        let select_arguments: Vec<Vec<u8>> = [b"SELECT", std.bytes.of_str(database_text)]
+        encode_command_frame(mut output, select_arguments)
+    }
+    encode_command_frame(mut output, arguments)
+}
+
+/// File-backed AOF persistence layer powered by `std.sys.Fs` and configured via `BLEEDS_AOF_PATH`.
+pub layer Journal.Aof: Journal needs { std.sys.Fs, std.sys.Env } {
+    fn record(database_index: DbIndex, arguments: [Vec<u8>]) fails { std.sys.IoError } {
+        let .Some(path) = std.sys.Env.var(AOF_PATH_ENV) else { return }
+        if path.is_empty() || arguments.len() == 0 {
+            return
+        }
+        let frame = std.bytes.Bytes.with_capacity(64)
+        encode_journal_entry(mut frame, database_index, arguments)
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, frame)?
+    }
+
+    fn truncate() fails { std.sys.IoError } {
+        let .Some(path) = std.sys.Env.var(AOF_PATH_ENV) else { return }
+        if path.is_empty() {
+            return
+        }
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Reads and decodes all complete RESP command frames from an existing AOF file.
+/// Tolerates truncated trailing records caused by abrupt process termination (`SIGKILL`).
+pub fn read_aof_commands(path: str) -> Vec<Command> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return []
+    }
+    let raw_bytes = std.sys.Fs.read(path)?
+    let commands: Vec<Command> = []
+    let total = raw_bytes.len()
+    loop (offset: u64 = 0) {
+        if offset >= total {
+            break
+        }
+        match decode_command(raw_bytes[offset..total]) {
+            .Complete { command, consumed } => {
+                commands.push(move command)
+                continue(offset + consumed)
+            },
+            .Ignored { consumed } => {
+                continue(offset + consumed)
+            },
+            .Incomplete => break,
+            .ProtocolError(_) => break,
+        }
+    }
+    commands
+}

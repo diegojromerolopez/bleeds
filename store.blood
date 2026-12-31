@@ -1,0 +1,935 @@
+/// Core in-memory multi-database Redis key-value store with injected `Clock` and expiration.
+namespace bleeds
+
+/// Nanoseconds per millisecond for converting `std.sys.Clock.wall()` timestamps.
+priv const NANOS_PER_MS: i64 = 1_000_000
+
+/// Reads the current UTC wall-clock timestamp in milliseconds from the injected `Clock` service.
+pub fn current_time_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / NANOS_PER_MS
+}
+
+/// One logical Redis database storing binary-safe keys, entries, and per-key WATCH revisions.
+pub struct Database {
+    pub entries: Map<Vec<u8>, Entry>
+    pub key_revisions: Map<Vec<u8>, u64>
+    pub flush_epoch: u64
+}
+
+pub fn Database.new() -> Database {
+    Database { entries: Map.new(), key_revisions: Map.new(), flush_epoch: 0 }
+}
+
+/// Multi-database Redis store holding `DATABASE_COUNT` isolated databases plus runtime config and stats.
+pub struct Store {
+    pub databases: Vec<Database>
+    pub config: Map<str, str>
+    pub expired_keys: u64
+    pub expired_keys_active: u64
+    pub rng_state: u64
+}
+
+/// Creates a fresh store with 16 empty databases and baseline Redis configuration entries.
+pub fn Store.new() -> Store {
+    let databases: Vec<Database> = Vec.with_capacity(DATABASE_COUNT)
+    for _ in 0..DATABASE_COUNT {
+        databases.push(Database.new())
+    }
+    let config: Map<str, str> = Map.new()
+    config.insert("databases", "16")
+    config.insert("appendonly", "no")
+    config.insert("save", "")
+    Store {
+        databases: move databases,
+        config: move config,
+        expired_keys: 0,
+        expired_keys_active: 0,
+        rng_state: 0x9E37_79B9_7F4A_7C15,
+    }
+}
+
+/// Advances the store's xorshift64* PRNG and returns a uniform pseudo-random index in `0..bound`.
+@overflow(wrap)
+pub fn next_random_index(mut store: Store, bound: u64) -> u64
+    requires bound > 0
+    ensures { index => index < bound }
+{
+    let seed = store.rng_state
+    let step_one = seed ^ (seed >> 12)
+    let step_two = step_one ^ (step_one << 25)
+    let step_three = step_two ^ (step_two >> 27)
+    store.rng_state = if step_three == 0 { 0x9E37_79B9_7F4A_7C15 } else { step_three }
+    let mixed = store.rng_state * 0x2545_F491_4F6C_DD1D
+    mixed % bound
+}
+
+/// Increments the WATCH revision counter for `key` in `database`.
+pub fn touch_revision(mut store: Store, database: DbIndex, key: [u8]) {
+    if store.databases[database].key_revisions.index_of_slice_opt(key) is .Some(index) {
+        store.databases[database].key_revisions.with_value_mut(index) { mut revision => revision += 1 }
+    } else {
+        store.databases[database].key_revisions.insert(key.to_vec(), 1)
+    }
+}
+
+/// Returns the current `(revision, flush_epoch)` snapshot for `key` in `database`.
+pub fn key_revision(store: Store, database: DbIndex, key: [u8]) -> (u64, u64) {
+    let revision = match store.databases[database].key_revisions.index_of_slice_opt(key) {
+        .Some(index) => store.databases[database].key_revisions.values_view()[index],
+        .None => 0,
+    }
+    (revision, store.databases[database].flush_epoch)
+}
+
+/// Returns `true` if `expire_at_ms` has passed relative to `now_ms`.
+pub fn is_expired_at(expire_at_ms: Option<i64>, now_ms: i64) -> bool {
+    match expire_at_ms {
+        .Some(deadline) => now_ms >= deadline,
+        .None => false,
+    }
+}
+
+/// Evicts `key` lazily if it exists and its expiration deadline has passed.
+/// Returns `true` when the key is currently present and live.
+pub fn ensure_live(mut store: Store, database: DbIndex, key: [u8]) -> bool needs { std.sys.Clock } {
+    let now_ms = current_time_ms()
+    let expired = match store.databases[database].entries.index_of_slice_opt(key) {
+        .None => return false,
+        .Some(index) => {
+            let entry = store.databases[database].entries.values_view()[index]
+            is_expired_at(entry.expire_at_ms, now_ms)
+        },
+    }
+    if expired {
+        let _ = store.databases[database].entries.remove(key.to_vec())
+        touch_revision(mut store, database, key)
+        store.expired_keys += 1
+        false
+    } else {
+        true
+    }
+}
+
+/// Evicts all expired keys in `database` against the current `Clock`.
+pub fn purge_expired(mut store: Store, database: DbIndex) needs { std.sys.Clock } {
+    let now_ms = current_time_ms()
+    let before = store.databases[database].entries.len()
+    store.databases[database].entries.retain { _key, entry => !is_expired_at(entry.expire_at_ms, now_ms) }
+    store.expired_keys += before - store.databases[database].entries.len()
+}
+
+/// Active background expiration cycle across all databases (updates `expired_keys_active`).
+pub fn active_expire_cycle(mut store: Store) needs { std.sys.Clock } {
+    let now_ms = current_time_ms()
+    for database_index in 0..DATABASE_COUNT {
+        let before = store.databases[database_index].entries.len()
+        if before == 0 {
+            continue
+        }
+        store.databases[database_index].entries.retain { _key, entry => !is_expired_at(entry.expire_at_ms, now_ms) }
+        let removed = before - store.databases[database_index].entries.len()
+        store.expired_keys += removed
+        store.expired_keys_active += removed
+    }
+}
+
+/// Existence precondition for `SET` — makes `NX` + `XX` simultaneously unrepresentable.
+@derive(Copy, Eq, Show)
+pub enum ExistenceGuard {
+    Any
+    OnlyAbsent
+    OnlyPresent
+}
+
+/// Options governing `SET` execution (existence guard, expiration, return-old, keep-TTL).
+@derive(Copy, Eq)
+pub struct SetOptions {
+    pub existence: ExistenceGuard = .Any
+    pub return_old: bool = false
+    pub keep_ttl: bool = false
+    pub expire_at_ms: Option<i64> = .None
+}
+
+/// Result of a `SET` operation.
+pub struct SetOutcome {
+    pub applied: bool
+    pub previous_value: Option<Vec<u8>>
+}
+
+/// Executes `SET` with full Redis semantics (`NX`, `XX`, `GET`, `KEEPTTL`, `EX`/`PX`/`EXAT`/`PXAT`).
+pub fn set_string(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    move value: Vec<u8>,
+    options: SetOptions,
+) -> SetOutcome needs { std.sys.Clock } fails { Error } {
+    let exists = ensure_live(mut store, database, key)
+    let previous: Option<Vec<u8>> = if options.return_old && exists {
+        let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+            fail Error.NoSuchKey
+        }
+        match store.databases[database].entries.values_view()[index].value {
+            .String(old_bytes) => .Some(old_bytes.clone()),
+            _ => fail Error.WrongType,
+        }
+    } else {
+        .None
+    }
+    let blocked = match options.existence {
+        .Any => false,
+        .OnlyAbsent => exists,
+        .OnlyPresent => !exists,
+    }
+    if blocked {
+        return SetOutcome { applied: false, previous_value: move previous }
+    }
+    let resolved_expire: Option<i64> = if options.keep_ttl && exists {
+        match store.databases[database].entries.index_of_slice_opt(key) {
+            .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+            .None => .None,
+        }
+    } else {
+        options.expire_at_ms
+    }
+    let entry = Entry { value: .String(move value), expire_at_ms: resolved_expire }
+    store.databases[database].entries.insert(key.to_vec(), move entry)
+    touch_revision(mut store, database, key)
+    SetOutcome { applied: true, previous_value: move previous }
+}
+
+/// Retrieves a string value, returning `.None` if absent/expired or failing `Error.WrongType`.
+pub fn get_string(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return .None
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return .None
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .String(bytes) => .Some(bytes.clone()),
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Appends `suffix` to a string key (creating it if absent) and returns the new byte length.
+pub fn append_string(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    suffix: [u8],
+) -> u64 needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        let created = suffix.to_vec()
+        let new_len = created.len()
+        store.databases[database].entries.insert(
+            key.to_vec(),
+            Entry { value: .String(move created), expire_at_ms: .None },
+        )
+        touch_revision(mut store, database, key)
+        return new_len
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return 0
+    }
+    if !(store.databases[database].entries.values_view()[index].value is .String(_)) {
+        fail Error.WrongType
+    }
+    let new_len: u64 = 0
+    store.databases[database].entries.with_value_mut(index) { mut entry =>
+        match entry.value {
+            .String(existing) => {
+                let updated = existing.clone()
+                for offset in 0..suffix.len() {
+                    updated.push(suffix[offset])
+                }
+                new_len = updated.len()
+                entry.value = .String(move updated)
+            },
+            _ => (),
+        }
+    }
+    touch_revision(mut store, database, key)
+    new_len
+}
+
+/// Returns the byte length of a string key (`0` if missing; fails `Error.WrongType` on other types).
+pub fn string_len(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+) -> u64 needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, key) {
+        return 0
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return 0
+    }
+    match store.databases[database].entries.values_view()[index].value {
+        .String(bytes) => bytes.len(),
+        _ => fail Error.WrongType,
+    }
+}
+
+/// Returns the inclusive substring `[raw_start, raw_stop]` of a string key.
+pub fn get_range(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    raw_start: i64,
+    raw_stop: i64,
+) -> Vec<u8> needs { std.sys.Clock } fails { Error } {
+    let .Some(bytes) = get_string(mut store, database, key)? else {
+        return []
+    }
+    let range = normalize_getrange_bounds(raw_start, raw_stop, bytes.len())
+    if range.is_empty {
+        return []
+    }
+    bytes[range.start..range.stop + 1].to_vec()
+}
+
+/// Overwrites part of a string key starting at `offset` (zero-padding if needed).
+pub fn set_range(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    offset: u64,
+    replacement: [u8],
+) -> u64 needs { std.sys.Clock } fails { Error } {
+    let live = ensure_live(mut store, database, key)
+    if !live && replacement.len() == 0 {
+        return 0
+    }
+    let existing_bytes: Vec<u8> = if live {
+        get_string(mut store, database, key)? ?? []
+    } else {
+        []
+    }
+    if replacement.len() == 0 {
+        return existing_bytes.len()
+    }
+    if offset > MAX_BULK_LENGTH.to_u64() || replacement.len() > MAX_BULK_LENGTH.to_u64() - offset {
+        fail Error.MaxBulkSize
+    }
+    let needed = offset + replacement.len()
+    if needed > existing_bytes.len() {
+        existing_bytes.resize_u8(needed, 0)
+    }
+    for index in 0..replacement.len() {
+        existing_bytes[offset + index] = replacement[index]
+    }
+    let final_len = existing_bytes.len()
+    let expire_at: Option<i64> = if live {
+        match store.databases[database].entries.index_of_slice_opt(key) {
+            .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    store.databases[database].entries.insert(
+        key.to_vec(),
+        Entry { value: .String(move existing_bytes), expire_at_ms: expire_at },
+    )
+    touch_revision(mut store, database, key)
+    final_len
+}
+
+/// Sets bit `bit_offset` in a string key to `bit_value` (`0` or `1`) and returns its prior bit value.
+pub fn set_bit(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    bit_offset: u64,
+    bit_value: u8,
+) -> i64 needs { std.sys.Clock } fails { Error }
+    requires bit_value <= 1
+{
+    let byte_index = bit_offset / 8
+    if byte_index >= MAX_BULK_LENGTH.to_u64() {
+        fail Error.OutOfRange
+    }
+    let live = ensure_live(mut store, database, key)
+    let bytes: Vec<u8> = if live {
+        get_string(mut store, database, key)? ?? []
+    } else {
+        []
+    }
+    let needed = byte_index + 1
+    if needed > bytes.len() {
+        bytes.resize_u8(needed, 0)
+    }
+    let shift: u8 = (7 - (bit_offset % 8)).to_u8()
+    let mask: u8 = 1u8 << shift
+    let previous_bit: i64 = if (bytes[byte_index] & mask) != 0 { 1 } else { 0 }
+    if bit_value == 1 {
+        bytes[byte_index] = bytes[byte_index] | mask
+    } else {
+        bytes[byte_index] = bytes[byte_index] & (~mask)
+    }
+    let expire_at: Option<i64> = if live {
+        match store.databases[database].entries.index_of_slice_opt(key) {
+            .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    store.databases[database].entries.insert(
+        key.to_vec(),
+        Entry { value: .String(move bytes), expire_at_ms: expire_at },
+    )
+    touch_revision(mut store, database, key)
+    previous_bit
+}
+
+/// Returns bit `bit_offset` of a string key (`0` if key absent or offset past end).
+pub fn get_bit(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    bit_offset: u64,
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let .Some(bytes) = get_string(mut store, database, key)? else {
+        return 0
+    }
+    let byte_index = bit_offset / 8
+    if byte_index >= bytes.len() {
+        return 0
+    }
+    let shift: u8 = (7 - (bit_offset % 8)).to_u8()
+    if ((bytes[byte_index] >> shift) & 1) != 0 { 1 } else { 0 }
+}
+
+/// Parses a Redis strict integer string (no leading/trailing whitespace, no leading `+` or `00`).
+pub fn parse_redis_i64(bytes: [u8]) -> i64 fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.NotInteger
+    }
+    let negative = bytes[0] == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= bytes.len() {
+        fail Error.NotInteger
+    }
+    if bytes[start] == '0' && (bytes.len() - start > 1 || negative) {
+        fail Error.NotInteger
+    }
+    for index in start..bytes.len() {
+        let byte = bytes[index]
+        if byte < '0' || byte > '9' {
+            fail Error.NotInteger
+        }
+    }
+    std.num.parse_i64_bytes(bytes) catch {
+        std.Malformed => fail Error.NotInteger,
+        std.Overflow => fail Error.NotInteger,
+    }
+}
+
+/// Formats an `i64` into ASCII decimal bytes.
+pub fn format_i64_bytes(number: i64) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.with_capacity(24)
+    buffer.push_i64(number)
+    buffer.into_vec()
+}
+
+/// Atomically adds `delta` to a string key's integer value (preserving existing TTL).
+pub fn increment_by(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    delta: i64,
+) -> i64 needs { std.sys.Clock } fails { Error } {
+    let live = ensure_live(mut store, database, key)
+    let current: i64 = if live {
+        match get_string(mut store, database, key)? {
+            .Some(bytes) => parse_redis_i64(bytes)?,
+            .None => 0,
+        }
+    } else {
+        0
+    }
+    let updated = std.i64.checked_add(current, delta) catch {
+        std.Overflow => fail Error.IntegerOverflow,
+    }
+    let expire_at: Option<i64> = if live {
+        match store.databases[database].entries.index_of_slice_opt(key) {
+            .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    store.databases[database].entries.insert(
+        key.to_vec(),
+        Entry { value: .String(format_i64_bytes(updated)), expire_at_ms: expire_at },
+    )
+    touch_revision(mut store, database, key)
+    updated
+}
+
+/// Parses a Redis float string (rejecting leading/trailing whitespace, NaN, and disallowed infinities).
+pub fn parse_redis_f64(bytes: [u8], allow_infinity: bool) -> f64 fails { Error } {
+    if bytes.len() == 0 {
+        fail Error.NotFloat
+    }
+    let first = bytes[0]
+    let last = bytes[bytes.len() - 1]
+    if std.text.is_ascii_space(first) || std.text.is_ascii_space(last) {
+        fail Error.NotFloat
+    }
+    for index in 0..bytes.len() {
+        if bytes[index] == '\0' {
+            fail Error.NotFloat
+        }
+    }
+    let text = std.bytes.to_str(bytes) catch {
+        std.Malformed => fail Error.NotFloat,
+    }
+    let lower = std.text.ascii_lower_str(text)
+    if lower == "inf" || lower == "+inf" || lower == "infinity" || lower == "+infinity" {
+        if allow_infinity {
+            return std.f64.INFINITY
+        }
+        fail Error.NotFloat
+    }
+    if lower == "-inf" || lower == "-infinity" {
+        if allow_infinity {
+            return std.f64.NEG_INFINITY
+        }
+        fail Error.NotFloat
+    }
+    let parsed = std.num.parse_f64_bytes(bytes) catch {
+        std.Malformed => fail Error.NotFloat,
+    }
+    if parsed.is_nan() || (!allow_infinity && parsed.is_infinite()) {
+        fail Error.NotFloat
+    }
+    parsed
+}
+
+/// Formats a finite `f64` in compact Redis style (normalizing `-0` to `0`).
+pub fn format_redis_f64(value: f64) -> Vec<u8> {
+    if value == 0.0 {
+        return b"0"
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { b"inf" } else { b"-inf" }
+    }
+    let output = ""
+    std.text.push_f64_shortest_compact(mut output, value)
+    std.bytes.of_str(output)
+}
+
+/// Increments a string key by floating-point `delta`, preserving existing TTL.
+pub fn increment_by_float(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    delta: f64,
+) -> Vec<u8> needs { std.sys.Clock } fails { Error } {
+    let live = ensure_live(mut store, database, key)
+    let current: f64 = if live {
+        match get_string(mut store, database, key)? {
+            .Some(bytes) => parse_redis_f64(bytes, false)?,
+            .None => 0.0,
+        }
+    } else {
+        0.0
+    }
+    let updated = current + delta
+    if updated.is_nan() || updated.is_infinite() {
+        fail Error.NotFloat
+    }
+    let formatted = format_redis_f64(updated)
+    let expire_at: Option<i64> = if live {
+        match store.databases[database].entries.index_of_slice_opt(key) {
+            .Some(index) => store.databases[database].entries.values_view()[index].expire_at_ms,
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    store.databases[database].entries.insert(
+        key.to_vec(),
+        Entry { value: .String(formatted.clone()), expire_at_ms: expire_at },
+    )
+    touch_revision(mut store, database, key)
+    formatted
+}
+
+/// Deletes `keys` from `database` and returns how many live keys were removed.
+pub fn delete_keys(mut store: Store, database: DbIndex, keys: [Vec<u8>]) -> i64 needs { std.sys.Clock } {
+    let removed: i64 = 0
+    for key in keys {
+        if ensure_live(mut store, database, key) {
+            if store.databases[database].entries.remove(key) is .Some(_) {
+                touch_revision(mut store, database, key)
+                removed += 1
+            }
+        }
+    }
+    removed
+}
+
+/// Counts how many keys in `keys` currently exist (duplicates are counted each time, matching Redis).
+pub fn count_existing(mut store: Store, database: DbIndex, keys: [Vec<u8>]) -> i64 needs { std.sys.Clock } {
+    let found: i64 = 0
+    for key in keys {
+        if ensure_live(mut store, database, key) {
+            found += 1
+        }
+    }
+    found
+}
+
+/// Returns the Redis `TYPE` name for `key`, or `"none"` if missing/expired.
+pub fn key_type(mut store: Store, database: DbIndex, key: [u8]) -> str needs { std.sys.Clock } {
+    if !ensure_live(mut store, database, key) {
+        return "none"
+    }
+    match store.databases[database].entries.index_of_slice_opt(key) {
+        .Some(index) => store.databases[database].entries.values_view()[index].value.type_name(),
+        .None => "none",
+    }
+}
+
+/// Valid conditional expiration rule — makes conflicting flags (`NX+XX`, `GT+LT`) unrepresentable.
+@derive(Copy, Eq, Show)
+pub enum ExpireCondition {
+    Always
+    IfAbsent
+    IfPresent
+    IfGreater
+    IfLess
+    IfPresentAndGreater
+    IfPresentAndLess
+}
+
+/// Sets an absolute millisecond expiration on `key` subject to `condition`.
+/// If the deadline is already in the past, Redis immediately deletes the key and returns `true`.
+pub fn set_expire_at(
+    mut store: Store,
+    database: DbIndex,
+    key: [u8],
+    deadline_ms: i64,
+    condition: ExpireCondition,
+) -> bool needs { std.sys.Clock } {
+    if !ensure_live(mut store, database, key) {
+        return false
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return false
+    }
+    let current_expire = store.databases[database].entries.values_view()[index].expire_at_ms
+    let allowed = match condition {
+        .Always => true,
+        .IfAbsent => current_expire is .None,
+        .IfPresent => current_expire is .Some(_),
+        .IfGreater | .IfPresentAndGreater => match current_expire {
+            .None => false,
+            .Some(existing) => deadline_ms > existing,
+        },
+        .IfLess => match current_expire {
+            .None => true,
+            .Some(existing) => deadline_ms < existing,
+        },
+        .IfPresentAndLess => match current_expire {
+            .None => false,
+            .Some(existing) => deadline_ms < existing,
+        },
+    }
+    if !allowed {
+        return false
+    }
+    let now_ms = current_time_ms()
+    if deadline_ms <= now_ms {
+        let _ = store.databases[database].entries.remove(key.to_vec())
+        touch_revision(mut store, database, key)
+        return true
+    }
+    store.databases[database].entries.with_value_mut(index) { mut entry =>
+        entry.expire_at_ms = .Some(deadline_ms)
+    }
+    touch_revision(mut store, database, key)
+    true
+}
+
+/// Removes an existing timeout from `key`, returning `true` if a timeout was removed.
+pub fn persist_key(mut store: Store, database: DbIndex, key: [u8]) -> bool needs { std.sys.Clock } {
+    if !ensure_live(mut store, database, key) {
+        return false
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return false
+    }
+    if !(store.databases[database].entries.values_view()[index].expire_at_ms is .Some(_)) {
+        return false
+    }
+    store.databases[database].entries.with_value_mut(index) { mut entry =>
+        entry.expire_at_ms = .None
+    }
+    touch_revision(mut store, database, key)
+    true
+}
+
+/// Returns remaining TTL in milliseconds: `-2` if missing, `-1` if persistent, else `>= 0`.
+pub fn pttl_ms(mut store: Store, database: DbIndex, key: [u8]) -> i64 needs { std.sys.Clock }
+    ensures { result => result >= -2 }
+{
+    if !ensure_live(mut store, database, key) {
+        return -2
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return -2
+    }
+    match store.databases[database].entries.values_view()[index].expire_at_ms {
+        .None => -1,
+        .Some(deadline) => {
+            let remaining = deadline - current_time_ms()
+            if remaining < 0 { 0 } else { remaining }
+        },
+    }
+}
+
+/// Returns remaining TTL in seconds using Redis rounding (`(pttl + 500) / 1000`).
+pub fn ttl_seconds(mut store: Store, database: DbIndex, key: [u8]) -> i64 needs { std.sys.Clock }
+    ensures { result => result >= -2 }
+{
+    let milliseconds = pttl_ms(mut store, database, key)
+    if milliseconds < 0 {
+        milliseconds
+    } else {
+        (milliseconds + 500) / 1000
+    }
+}
+
+/// Returns absolute expiration timestamp in milliseconds (`-2` missing, `-1` persistent).
+pub fn pexpiretime_ms(mut store: Store, database: DbIndex, key: [u8]) -> i64 needs { std.sys.Clock } {
+    if !ensure_live(mut store, database, key) {
+        return -2
+    }
+    let .Some(index) = store.databases[database].entries.index_of_slice_opt(key) else {
+        return -2
+    }
+    match store.databases[database].entries.values_view()[index].expire_at_ms {
+        .None => -1,
+        .Some(deadline) => deadline,
+    }
+}
+
+/// Returns all live keys matching glob `pattern` in `database`.
+pub fn matching_keys(mut store: Store, database: DbIndex, pattern: [u8]) -> Vec<Vec<u8>> needs { std.sys.Clock } {
+    purge_expired(mut store, database)
+    [key.clone() for key in store.databases[database].entries.keys_view() if matches_glob(pattern, key)]
+}
+
+/// Returns the number of live keys in `database`.
+pub fn database_size(mut store: Store, database: DbIndex) -> i64 needs { std.sys.Clock } {
+    purge_expired(mut store, database)
+    store.databases[database].entries.len().to_i64()
+}
+
+/// Clears all entries in `database`.
+pub fn flush_database(mut store: Store, database: DbIndex) {
+    store.databases[database].entries.clear()
+    store.databases[database].key_revisions.clear()
+    store.databases[database].flush_epoch += 1
+}
+
+/// Clears all entries across every logical database.
+pub fn flush_all(mut store: Store) {
+    for database_index in 0..DATABASE_COUNT {
+        store.databases[database_index].entries.clear()
+        store.databases[database_index].key_revisions.clear()
+        store.databases[database_index].flush_epoch += 1
+    }
+}
+
+/// Renames `source` to `destination` (preserving TTL). If `only_if_absent` (`RENAMENX`),
+/// returns `false` when `destination` already exists.
+pub fn rename_key(
+    mut store: Store,
+    database: DbIndex,
+    source: [u8],
+    destination: [u8],
+    only_if_absent: bool,
+) -> bool needs { std.sys.Clock } fails { Error } {
+    if !ensure_live(mut store, database, source) {
+        fail Error.NoSuchKey
+    }
+    if source.eq(destination) {
+        return !only_if_absent
+    }
+    if only_if_absent && ensure_live(mut store, database, destination) {
+        return false
+    }
+    let .Some(entry) = store.databases[database].entries.remove(source.to_vec()) else {
+        fail Error.NoSuchKey
+    }
+    store.databases[database].entries.insert(destination.to_vec(), move entry)
+    touch_revision(mut store, database, source)
+    touch_revision(mut store, database, destination)
+    true
+}
+
+/// Moves `key` from `source_database` to `target_database` if absent in `target_database`.
+pub fn move_key(
+    mut store: Store,
+    source_database: DbIndex,
+    target_database: DbIndex,
+    key: [u8],
+) -> bool needs { std.sys.Clock } {
+    if source_database == target_database {
+        return false
+    }
+    if !ensure_live(mut store, source_database, key) || ensure_live(mut store, target_database, key) {
+        return false
+    }
+    let .Some(entry) = store.databases[source_database].entries.remove(key.to_vec()) else {
+        return false
+    }
+    store.databases[target_database].entries.insert(key.to_vec(), move entry)
+    touch_revision(mut store, source_database, key)
+    touch_revision(mut store, target_database, key)
+    true
+}
+
+/// Copies `source` from `source_database` to `destination` in `target_database`.
+pub fn copy_key(
+    mut store: Store,
+    source_database: DbIndex,
+    target_database: DbIndex,
+    source: [u8],
+    destination: [u8],
+    replace_existing: bool,
+) -> bool needs { std.sys.Clock } {
+    if !ensure_live(mut store, source_database, source) {
+        return false
+    }
+    if source_database == target_database && source.eq(destination) {
+        return false
+    }
+    if !replace_existing && ensure_live(mut store, target_database, destination) {
+        return false
+    }
+    let .Some(index) = store.databases[source_database].entries.index_of_slice_opt(source) else {
+        return false
+    }
+    let cloned = store.databases[source_database].entries.values_view()[index].clone()
+    store.databases[target_database].entries.insert(destination.to_vec(), move cloned)
+    touch_revision(mut store, target_database, destination)
+    true
+}
+
+/// One contiguous matched range pair `([a_start, a_end], [b_start, b_end])` produced by `LCS IDX`.
+@derive(Copy, Eq, Show)
+pub struct LcsMatch {
+    pub first_start: u64
+    pub first_end: u64
+    pub second_start: u64
+    pub second_end: u64
+}
+
+/// Result of computing the Longest Common Subsequence between two byte strings.
+pub struct LcsResult {
+    pub subsequence: Vec<u8>
+    pub matches: Vec<LcsMatch>
+    pub total_length: u64
+}
+
+/// Computes the Longest Common Subsequence and contiguous match index ranges (exact Redis `LCS` DP).
+pub fn compute_lcs(first: [u8], second: [u8], min_match_len: u64) -> LcsResult {
+    let first_len = first.len()
+    let second_len = second.len()
+    let cols = second_len + 1
+    let table: Vec<u32> = Vec.filled((first_len + 1) * cols, 0)
+    for row in 1..=first_len {
+        let prev_row_off = (row - 1) * cols
+        let row_off = row * cols
+        let first_byte = first[row - 1]
+        for col in 1..=second_len {
+            if first_byte == second[col - 1] {
+                table[row_off + col] = table[prev_row_off + col - 1] + 1
+            } else {
+                let above = table[prev_row_off + col]
+                let left = table[row_off + col - 1]
+                table[row_off + col] = if above >= left { above } else { left }
+            }
+        }
+    }
+    let total_length = table[first_len * cols + second_len].to_u64()
+    let reversed: Vec<u8> = Vec.with_capacity(total_length)
+    let matches: Vec<LcsMatch> = []
+    let row = first_len
+    let col = second_len
+    let in_range = false
+    let a_start: u64 = 0
+    let a_end: u64 = 0
+    let b_start: u64 = 0
+    let b_end: u64 = 0
+    while row > 0 && col > 0 {
+        if first[row - 1] == second[col - 1] {
+            reversed.push(first[row - 1])
+            if !in_range {
+                in_range = true
+                a_end = row - 1
+                b_end = col - 1
+            }
+            a_start = row - 1
+            b_start = col - 1
+            row -= 1
+            col -= 1
+        } else {
+            if in_range {
+                let match_len = a_end - a_start + 1
+                if match_len >= min_match_len {
+                    matches.push(LcsMatch {
+                        first_start: a_start,
+                        first_end: a_end,
+                        second_start: b_start,
+                        second_end: b_end,
+                    })
+                }
+                in_range = false
+            }
+            let above = table[(row - 1) * cols + col]
+            let left = table[row * cols + col - 1]
+            if above >= left {
+                row -= 1
+            } else {
+                col -= 1
+            }
+        }
+    }
+    if in_range {
+        let match_len = a_end - a_start + 1
+        if match_len >= min_match_len {
+            matches.push(LcsMatch {
+                first_start: a_start,
+                first_end: a_end,
+                second_start: b_start,
+                second_end: b_end,
+            })
+        }
+    }
+    reversed.reverse()
+    LcsResult { subsequence: move reversed, matches: move matches, total_length: total_length }
+}
+
+/// Returns one pseudo-random live key from `database`, or `.None` if empty.
+pub fn random_key(mut store: Store, database: DbIndex) -> Option<Vec<u8>> needs { std.sys.Clock } {
+    purge_expired(mut store, database)
+    let count = store.databases[database].entries.len()
+    if count == 0 {
+        .None
+    } else {
+        let pick = next_random_index(mut store, count)
+        .Some(store.databases[database].entries.keys_view()[pick].clone())
+    }
+}

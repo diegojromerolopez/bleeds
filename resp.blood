@@ -1,0 +1,349 @@
+/// Binary-safe RESP2 streaming decoder and encoder with explicit protocol contracts.
+namespace bleeds
+
+/// Maximum length of a single RESP header or inline command line (Redis PROTO_INLINE_MAX_SIZE).
+pub const MAX_INLINE_LINE_BYTES: u64 = 65_536
+
+/// Maximum multibulk array length accepted on the wire (1,048,576 elements).
+pub const MAX_MULTIBULK_LENGTH: i64 = 1_048_576
+
+/// Maximum bulk string payload length accepted on the wire (512 MiB).
+pub const MAX_BULK_LENGTH: i64 = 536_870_912
+
+/// Encodes a single `Reply` into `output` in RESP2 wire format.
+pub fn encode_reply(mut output: std.bytes.Bytes, reply: Reply) {
+    match reply {
+        .SimpleString(text) => {
+            output.push_byte('+')
+            output.push_str(text)
+            output.push_str("\r\n")
+        },
+        .Error(message) => {
+            output.push_byte('-')
+            output.push_str(message)
+            output.push_str("\r\n")
+        },
+        .Integer(number) => {
+            output.push_byte(':')
+            output.push_i64(number)
+            output.push_str("\r\n")
+        },
+        .BulkBytes(payload) => {
+            output.push_byte('$')
+            output.push_u64(payload.len())
+            output.push_str("\r\n")
+            output.push_bytes(payload)
+            output.push_str("\r\n")
+        },
+        .BulkString(text) => {
+            output.push_byte('$')
+            output.push_u64(text.len())
+            output.push_str("\r\n")
+            output.push_str(text)
+            output.push_str("\r\n")
+        },
+        .NullBulk => {
+            output.push_str("$-1\r\n")
+        },
+        .NullArray => {
+            output.push_str("*-1\r\n")
+        },
+        .Array(items) => {
+            output.push_byte('*')
+            output.push_u64(items.len())
+            output.push_str("\r\n")
+            for item in items {
+                encode_reply(mut output, item)
+            }
+        },
+    }
+}
+
+/// Finds the offset of the next `\r\n` starting at `offset`, returning `.None` if not yet present.
+priv fn find_crlf(buffer: [u8], offset: u64) -> Option<u64>
+    requires offset <= buffer.len()
+    ensures { found => !(found is .Some(position)) || (position >= offset && position + 1 < buffer.len()) }
+{
+    let total = buffer.len()
+    loop (cursor: u64 = offset) {
+        if cursor + 1 >= total {
+            break .None
+        }
+        let carriage_return = std.bytes.find_byte(buffer, cursor, total, '\r')
+        if carriage_return + 1 >= total {
+            break .None
+        }
+        if buffer[carriage_return + 1] == '\n' {
+            break .Some(carriage_return)
+        }
+        continue(carriage_return + 1)
+    }
+}
+
+/// Parses a strict signed 64-bit decimal integer from raw ASCII bytes (no whitespace, no NUL).
+priv fn parse_strict_i64(slice: [u8]) -> Option<i64> {
+    if slice.len() == 0 {
+        return .None
+    }
+    let negative = slice[0] == '-'
+    let start: u64 = if negative { 1 } else { 0 }
+    if start >= slice.len() {
+        return .None
+    }
+    for index in start..slice.len() {
+        let byte = slice[index]
+        if byte < '0' || byte > '9' {
+            return .None
+        }
+    }
+    .Some(std.num.parse_i64_bytes(slice) catch {
+        std.Malformed => return .None,
+        std.Overflow => return .None,
+    })
+}
+
+/// Formats a single byte for Redis protocol error diagnostics (`expected '$', got '<c>'`).
+priv fn format_unexpected_char(byte: u8) -> str {
+    if byte >= 32 && byte <= 126 {
+        let buffer = std.bytes.Bytes.with_capacity(1)
+        buffer.push_byte(byte)
+        buffer.into_str() ?? "?"
+    } else {
+        let hex = std.bytes.Bytes.with_capacity(4)
+        hex.push_str("\\x")
+        hex.push_hex(byte.to_u64(), 2, std.enc.Case.Lower)
+        hex.into_str() ?? "?"
+    }
+}
+
+/// Decodes one multibulk RESP2 request (`*<count>\r\n$<len>\r\n<payload>\r\n...`).
+priv fn decode_multibulk(buffer: [u8]) -> DecodeResult
+    requires buffer.len() > 0 && buffer[0] == '*'
+{
+    let total = buffer.len()
+    let header_end = match find_crlf(buffer, 1) {
+        .None => {
+            if total > MAX_INLINE_LINE_BYTES {
+                return .ProtocolError("ERR Protocol error: too big mbulk count string")
+            }
+            return .Incomplete
+        },
+        .Some(position) => position,
+    }
+    if header_end > MAX_INLINE_LINE_BYTES {
+        return .ProtocolError("ERR Protocol error: too big mbulk count string")
+    }
+    let count_slice = buffer[1..header_end]
+    let .Some(argument_count) = parse_strict_i64(count_slice) else {
+        return .ProtocolError("ERR Protocol error: invalid multibulk length")
+    }
+    if argument_count > MAX_MULTIBULK_LENGTH {
+        return .ProtocolError("ERR Protocol error: invalid multibulk length")
+    }
+    let after_header = header_end + 2
+    if argument_count <= 0 {
+        return .Ignored { consumed: after_header }
+    }
+    let expected_arguments = argument_count.to_u64()
+    let arguments: Vec<Vec<u8>> = Vec.with_capacity(expected_arguments)
+    loop (cursor: u64 = after_header, remaining: u64 = expected_arguments) {
+        if remaining == 0 {
+            break .Complete {
+                command: Command { arguments: move arguments },
+                consumed: cursor,
+            }
+        }
+        if cursor >= total {
+            break .Incomplete
+        }
+        if buffer[cursor] != '$' {
+            let received = format_unexpected_char(buffer[cursor])
+            break .ProtocolError("ERR Protocol error: expected '$$', got '$received'")
+        }
+        let bulk_line_end = match find_crlf(buffer, cursor + 1) {
+            .None => {
+                if total - cursor > MAX_INLINE_LINE_BYTES {
+                    break .ProtocolError("ERR Protocol error: too big bulk count string")
+                }
+                break .Incomplete
+            },
+            .Some(position) => position,
+        }
+        if bulk_line_end - cursor > MAX_INLINE_LINE_BYTES {
+            break .ProtocolError("ERR Protocol error: too big bulk count string")
+        }
+        let length_slice = buffer[cursor + 1..bulk_line_end]
+        let .Some(bulk_length) = parse_strict_i64(length_slice) else {
+            break .ProtocolError("ERR Protocol error: invalid bulk length")
+        }
+        if bulk_length < 0 || bulk_length > MAX_BULK_LENGTH {
+            break .ProtocolError("ERR Protocol error: invalid bulk length")
+        }
+        let payload_start = bulk_line_end + 2
+        let payload_length = bulk_length.to_u64()
+        if payload_start + payload_length + 2 > total {
+            break .Incomplete
+        }
+        let trailer_start = payload_start + payload_length
+        if buffer[trailer_start] != '\r' || buffer[trailer_start + 1] != '\n' {
+            break .ProtocolError("ERR Protocol error: invalid bulk terminator")
+        }
+        arguments.push(buffer[payload_start..trailer_start].to_vec())
+        continue(trailer_start + 2, remaining - 1)
+    }
+}
+
+/// Converts a single ASCII hex digit byte into its 0..15 value.
+priv fn hex_nibble(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' {
+        .Some(byte - '0')
+    } else if byte >= 'a' && byte <= 'f' {
+        .Some(byte - 'a' + 10)
+    } else if byte >= 'A' && byte <= 'F' {
+        .Some(byte - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Splits an inline Redis command line (handling single/double quotes and escapes).
+priv fn split_inline_arguments(line: [u8]) -> Result<Vec<Vec<u8>>, str> {
+    let length = line.len()
+    for check_index in 0..length {
+        if line[check_index] == '\0' {
+            return .Err("ERR Protocol error: NUL byte in inline request")
+        }
+    }
+    let arguments: Vec<Vec<u8>> = []
+    let cursor: u64 = 0
+    while cursor < length {
+        while cursor < length && (line[cursor] == ' ' || line[cursor] == '\t' || line[cursor] == '\r') {
+            cursor += 1
+        }
+        if cursor >= length {
+            break
+        }
+        let token = std.bytes.Bytes.new()
+        let in_double = false
+        let in_single = false
+        let done = false
+        while cursor < length && !done {
+            let byte = line[cursor]
+            if in_double {
+                if byte == '\\' && cursor + 3 < length && line[cursor + 1] == 'x' {
+                    if hex_nibble(line[cursor + 2]) is .Some(high) && hex_nibble(line[cursor + 3]) is .Some(low) {
+                        token.push_byte((high << 4) | low)
+                        cursor += 4
+                        continue
+                    }
+                }
+                if byte == '\\' && cursor + 1 < length {
+                    cursor += 1
+                    let escaped = line[cursor]
+                    let decoded: u8 = match escaped {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        'b' => 8,
+                        'a' => 7,
+                        _ => escaped,
+                    }
+                    token.push_byte(decoded)
+                    cursor += 1
+                } else if byte == '"' {
+                    if cursor + 1 < length && line[cursor + 1] != ' ' && line[cursor + 1] != '\t' && line[cursor + 1] != '\r' {
+                        return .Err("ERR Protocol error: unbalanced quotes in request")
+                    }
+                    in_double = false
+                    done = true
+                    cursor += 1
+                } else {
+                    token.push_byte(byte)
+                    cursor += 1
+                }
+            } else if in_single {
+                if byte == '\\' && cursor + 1 < length && line[cursor + 1] == '\'' {
+                    token.push_byte('\'')
+                    cursor += 2
+                } else if byte == '\'' {
+                    if cursor + 1 < length && line[cursor + 1] != ' ' && line[cursor + 1] != '\t' && line[cursor + 1] != '\r' {
+                        return .Err("ERR Protocol error: unbalanced quotes in request")
+                    }
+                    in_single = false
+                    done = true
+                    cursor += 1
+                } else {
+                    token.push_byte(byte)
+                    cursor += 1
+                }
+            } else {
+                if byte == ' ' || byte == '\t' || byte == '\r' {
+                    done = true
+                } else if byte == '"' {
+                    if token.len() > 0 {
+                        return .Err("ERR Protocol error: unbalanced quotes in request")
+                    }
+                    in_double = true
+                    cursor += 1
+                } else if byte == '\'' {
+                    if token.len() > 0 {
+                        return .Err("ERR Protocol error: unbalanced quotes in request")
+                    }
+                    in_single = true
+                    cursor += 1
+                } else {
+                    token.push_byte(byte)
+                    cursor += 1
+                }
+            }
+        }
+        if in_double || in_single {
+            return .Err("ERR Protocol error: unbalanced quotes in request")
+        }
+        arguments.push(token.into_vec())
+    }
+    .Ok(move arguments)
+}
+
+/// Decodes one inline Redis request terminated by `\n` (with optional preceding `\r`).
+priv fn decode_inline(buffer: [u8]) -> DecodeResult
+    requires buffer.len() > 0
+{
+    let total = buffer.len()
+    let line_feed = std.bytes.find_byte(buffer, 0, total, '\n')
+    if line_feed == total {
+        if total > MAX_INLINE_LINE_BYTES {
+            return .ProtocolError("ERR Protocol error: too big inline request")
+        }
+        return .Incomplete
+    }
+    if line_feed > MAX_INLINE_LINE_BYTES {
+        return .ProtocolError("ERR Protocol error: too big inline request")
+    }
+    let line_end = if line_feed > 0 && buffer[line_feed - 1] == '\r' { line_feed - 1 } else { line_feed }
+    match split_inline_arguments(buffer[0..line_end]) {
+        .Err(message) => .ProtocolError(message),
+        .Ok(arguments) => {
+            if arguments.len() == 0 {
+                .Ignored { consumed: line_feed + 1 }
+            } else {
+                .Complete {
+                    command: Command { arguments: move arguments },
+                    consumed: line_feed + 1,
+                }
+            }
+        },
+    }
+}
+
+/// Decodes the next complete RESP2 or inline command from `buffer` without mutating it.
+pub fn decode_command(buffer: [u8]) -> DecodeResult {
+    if buffer.len() == 0 {
+        return .Incomplete
+    }
+    if buffer[0] == '*' {
+        decode_multibulk(buffer)
+    } else {
+        decode_inline(buffer)
+    }
+}

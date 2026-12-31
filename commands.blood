@@ -1,0 +1,1848 @@
+/// Redis command validation, routing, transaction management, and journal recording.
+namespace bleeds
+
+/// Snapshot of one `WATCH`ed key recorded before `MULTI`/`EXEC`.
+pub struct WatchedKey {
+    pub database: DbIndex
+    pub key: Vec<u8>
+    pub revision: u64
+    pub flush_epoch: u64
+}
+
+/// Per-client session state (selected database, client metadata, WATCH list, and MULTI/EXEC queue).
+pub struct ClientSession {
+    pub selected_database: DbIndex
+    pub client_name: str
+    pub in_transaction: bool
+    pub transaction_dirty: bool
+    pub queued_commands: Vec<Command>
+    pub watched_keys: Vec<WatchedKey>
+}
+
+pub fn ClientSession.new() -> ClientSession {
+    ClientSession {
+        selected_database: 0,
+        client_name: "",
+        in_transaction: false,
+        transaction_dirty: false,
+        queued_commands: [],
+        watched_keys: [],
+    }
+}
+
+priv fn upper_ascii(bytes: [u8]) -> str {
+    std.text.ascii_upper_str(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn lower_ascii(bytes: [u8]) -> str {
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn wrong_arity(command_lower: str) -> CommandOutcome {
+    CommandOutcome.keep_open(.Error("ERR wrong number of arguments for '$command_lower' command"))
+}
+
+priv fn error_outcome(message: str) -> CommandOutcome {
+    CommandOutcome.keep_open(.Error(message.clone()))
+}
+
+priv fn ok_outcome() -> CommandOutcome {
+    CommandOutcome.keep_open(.SimpleString("OK"))
+}
+
+priv fn integer_outcome(value: i64) -> CommandOutcome {
+    CommandOutcome.keep_open(.Integer(value))
+}
+
+priv fn bytes_array_reply(items: [Vec<u8>]) -> Reply {
+    .Array([Reply.BulkBytes(item.clone()) for item in items])
+}
+
+priv fn parse_database_index(bytes: [u8]) -> DbIndex fails { Error } {
+    let parsed = parse_redis_i64(bytes)?
+    if parsed < 0 || parsed >= DATABASE_COUNT.to_i64() {
+        fail Error.IndexOutOfRange
+    }
+    match DbIndex.check(parsed.to_u64()) {
+        .Some(index) => index,
+        .None => fail Error.IndexOutOfRange,
+    }
+}
+
+/// Computes an absolute millisecond expiration deadline using checked 64-bit arithmetic.
+priv fn compute_expire_deadline_ms(now_ms: i64, unit: str, raw: i64) -> Option<i64> {
+    match unit {
+        "EX" | "EXPIRE" => {
+            let delta = std.i64.checked_mul(raw, 1000) catch { std.Overflow => return .None }
+            .Some(std.i64.checked_add(now_ms, delta) catch { std.Overflow => return .None })
+        },
+        "PX" | "PEXPIRE" => {
+            .Some(std.i64.checked_add(now_ms, raw) catch { std.Overflow => return .None })
+        },
+        "EXAT" | "EXPIREAT" => {
+            .Some(std.i64.checked_mul(raw, 1000) catch { std.Overflow => return .None })
+        },
+        _ => .Some(raw),
+    }
+}
+
+priv fn record_mutation(database: DbIndex, arguments: [Vec<u8>]) needs { Journal } {
+    if arguments.len() > 0 {
+        Journal.record(database, arguments) ?? ()
+    }
+}
+
+/// Top-level command entry point supporting `MULTI`/`EXEC`/`DISCARD`/`WATCH` and immediate execution.
+pub fn dispatch_command(
+    mut store: Store,
+    mut session: ClientSession,
+    move command: Command,
+) -> CommandOutcome needs { std.sys.Clock, Journal } {
+    if command.arguments.len() == 0 {
+        return error_outcome("ERR empty command")
+    }
+    let name = upper_ascii(command.arguments[0])
+    if name == "MULTI" {
+        if command.arguments.len() != 1 { return wrong_arity("multi") }
+        if session.in_transaction { return error_outcome("ERR MULTI calls can not be nested") }
+        session.in_transaction = true
+        session.transaction_dirty = false
+        session.queued_commands.clear()
+        return ok_outcome()
+    }
+    if name == "DISCARD" {
+        if command.arguments.len() != 1 { return wrong_arity("discard") }
+        if !session.in_transaction { return error_outcome("ERR DISCARD without MULTI") }
+        session.in_transaction = false
+        session.transaction_dirty = false
+        session.queued_commands.clear()
+        session.watched_keys.clear()
+        return ok_outcome()
+    }
+    if name == "WATCH" {
+        if command.arguments.len() < 2 { return wrong_arity("watch") }
+        if session.in_transaction { return error_outcome("ERR WATCH inside MULTI is not allowed") }
+        for index in 1..command.arguments.len() {
+            let key = command.arguments[index].clone()
+            let _ = ensure_live(mut store, session.selected_database, key)
+            let (revision, epoch) = key_revision(store, session.selected_database, key)
+            session.watched_keys.push(WatchedKey {
+                database: session.selected_database,
+                key: move key,
+                revision: revision,
+                flush_epoch: epoch,
+            })
+        }
+        return ok_outcome()
+    }
+    if name == "UNWATCH" {
+        if command.arguments.len() != 1 { return wrong_arity("unwatch") }
+        if !session.in_transaction {
+            session.watched_keys.clear()
+            return ok_outcome()
+        }
+    }
+    if name == "EXEC" {
+        if command.arguments.len() != 1 { return wrong_arity("exec") }
+        if !session.in_transaction { return error_outcome("ERR EXEC without MULTI") }
+        session.in_transaction = false
+        let dirty = session.transaction_dirty
+        session.transaction_dirty = false
+        let queued = std.mem.take(mut session.queued_commands)
+        let watched = std.mem.take(mut session.watched_keys)
+        if dirty {
+            return error_outcome("EXECABORT Transaction discarded because of previous errors.")
+        }
+        for item in watched {
+            let _ = ensure_live(mut store, item.database, item.key)
+            let (current_revision, current_epoch) = key_revision(store, item.database, item.key)
+            if current_revision != item.revision || current_epoch != item.flush_epoch {
+                return CommandOutcome.keep_open(.NullArray)
+            }
+        }
+        let replies: Vec<Reply> = Vec.with_capacity(queued.len())
+        for queued_command in move queued {
+            let outcome = execute_single_command(mut store, mut session, queued_command.arguments)
+            replies.push(move outcome.reply)
+        }
+        return CommandOutcome.keep_open(.Array(move replies))
+    }
+    if session.in_transaction {
+        if !is_known_command(name) {
+            session.transaction_dirty = true
+            let lower = lower_ascii(command.arguments[0])
+            return error_outcome("ERR unknown command '$lower'")
+        }
+        session.queued_commands.push(move command)
+        return CommandOutcome.keep_open(.SimpleString("QUEUED"))
+    }
+    execute_single_command(mut store, mut session, command.arguments)
+}
+
+/// Replays a single persisted AOF command against `store` without re-recording to the journal.
+pub fn replay_aof_command(
+    mut store: Store,
+    mut session: ClientSession,
+    arguments: [Vec<u8>],
+) needs { std.sys.Clock } {
+    provide { Journal.None } {
+        let _ = execute_single_command(mut store, mut session, arguments)
+    }
+}
+
+priv fn is_known_command(name: str) -> bool {
+    match name {
+        "PING" | "ECHO" | "QUIT" | "SELECT" | "CLIENT" | "COMMAND" | "INFO" | "CONFIG"
+        | "FUNCTION" | "SCRIPT" | "HELLO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL"
+        | "SWAPDB" | "WATCH" | "UNWATCH"
+        | "DEL" | "UNLINK" | "EXISTS" | "TYPE" | "KEYS" | "SCAN" | "RANDOMKEY" | "RENAME"
+        | "RENAMENX" | "MOVE" | "COPY" | "TOUCH" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
+        | "PEXPIREAT" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "PERSIST"
+        | "GET" | "SET" | "SETNX" | "SETEX" | "PSETEX" | "GETSET" | "GETDEL" | "GETEX"
+        | "MGET" | "MSET" | "MSETNX" | "MSETEX" | "APPEND" | "STRLEN" | "GETRANGE" | "SUBSTR"
+        | "SETRANGE" | "SETBIT" | "GETBIT" | "LCS" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT"
+        | "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LLEN" | "LRANGE"
+        | "LINDEX" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "LPOS" | "RPOPLPUSH" | "LMOVE"
+        | "HSET" | "HMSET" | "HSETNX" | "HGET" | "HMGET" | "HDEL" | "HEXISTS" | "HLEN"
+        | "HKEYS" | "HVALS" | "HGETALL" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN"
+        | "SADD" | "SREM" | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SCARD" | "SPOP"
+        | "SRANDMEMBER" | "SMOVE" | "SUNION" | "SUNIONSTORE" | "SUNIONCARD" | "SINTER" | "SINTERSTORE"
+        | "SINTERCARD" | "SDIFF" | "SDIFFSTORE" | "SDIFFCARD"
+        | "ZADD" | "ZREM" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZINCRBY"
+        | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
+        | "ZREVRANGEBYSCORE" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
+        | "ZPOPMIN" | "ZPOPMAX" => true,
+        _ => false,
+    }
+}
+
+priv fn execute_single_command(
+    mut store: Store,
+    mut session: ClientSession,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } {
+    if arguments.len() == 0 {
+        return error_outcome("ERR empty command")
+    }
+    let name = upper_ascii(arguments[0])
+    try {
+        match name {
+            "PING" | "ECHO" | "QUIT" | "SELECT" | "CLIENT" | "COMMAND" | "INFO" | "CONFIG"
+            | "FUNCTION" | "SCRIPT" | "HELLO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL"
+            | "SWAPDB" | "WATCH" | "UNWATCH" => {
+                handle_server(mut store, mut session, name, arguments)
+            },
+            "DEL" | "UNLINK" | "EXISTS" | "TYPE" | "KEYS" | "SCAN" | "RANDOMKEY" | "RENAME"
+            | "RENAMENX" | "MOVE" | "COPY" | "TOUCH" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
+            | "PEXPIREAT" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "PERSIST" => {
+                handle_keyspace(mut store, session.selected_database, name, arguments)?
+            },
+            "GET" | "SET" | "SETNX" | "SETEX" | "PSETEX" | "GETSET" | "GETDEL" | "GETEX"
+            | "MGET" | "MSET" | "MSETNX" | "MSETEX" | "APPEND" | "STRLEN" | "GETRANGE" | "SUBSTR"
+            | "SETRANGE" | "SETBIT" | "GETBIT" | "LCS" | "INCR" | "DECR" | "INCRBY" | "DECRBY" | "INCRBYFLOAT" => {
+                handle_string(mut store, session.selected_database, name, arguments)?
+            },
+            "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" | "LPOP" | "RPOP" | "LLEN" | "LRANGE"
+            | "LINDEX" | "LSET" | "LREM" | "LTRIM" | "LINSERT" | "LPOS" | "RPOPLPUSH" | "LMOVE" => {
+                handle_list(mut store, session.selected_database, name, arguments)?
+            },
+            "HSET" | "HMSET" | "HSETNX" | "HGET" | "HMGET" | "HDEL" | "HEXISTS" | "HLEN"
+            | "HKEYS" | "HVALS" | "HGETALL" | "HINCRBY" | "HINCRBYFLOAT" | "HSTRLEN" => {
+                handle_hash(mut store, session.selected_database, name, arguments)?
+            },
+            "SADD" | "SREM" | "SISMEMBER" | "SMISMEMBER" | "SMEMBERS" | "SCARD" | "SPOP"
+            | "SRANDMEMBER" | "SMOVE" | "SUNION" | "SUNIONSTORE" | "SUNIONCARD" | "SINTER" | "SINTERSTORE"
+            | "SINTERCARD" | "SDIFF" | "SDIFFSTORE" | "SDIFFCARD" => {
+                handle_set(mut store, session.selected_database, name, arguments)?
+            },
+            "ZADD" | "ZREM" | "ZSCORE" | "ZMSCORE" | "ZCARD" | "ZCOUNT" | "ZINCRBY"
+            | "ZRANK" | "ZREVRANK" | "ZRANGE" | "ZREVRANGE" | "ZRANGEBYSCORE"
+            | "ZREVRANGEBYSCORE" | "ZREMRANGEBYRANK" | "ZREMRANGEBYSCORE"
+            | "ZPOPMIN" | "ZPOPMAX" => {
+                handle_zset(mut store, session.selected_database, name, arguments)?
+            },
+            _ => {
+                let lower = lower_ascii(arguments[0])
+                error_outcome("ERR unknown command '$lower'")
+            },
+        }
+    } catch {
+        error => error_outcome("$error"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connection & Server Commands
+// ---------------------------------------------------------------------------
+
+priv fn handle_server(
+    mut store: Store,
+    mut session: ClientSession,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } {
+    let argument_count = arguments.len()
+    match name {
+        "PING" => {
+            if argument_count == 1 {
+                CommandOutcome.keep_open(.SimpleString("PONG"))
+            } else if argument_count == 2 {
+                CommandOutcome.keep_open(.BulkBytes(arguments[1].clone()))
+            } else {
+                wrong_arity("ping")
+            }
+        },
+        "ECHO" => {
+            if argument_count != 2 { return wrong_arity("echo") }
+            CommandOutcome.keep_open(.BulkBytes(arguments[1].clone()))
+        },
+        "QUIT" => CommandOutcome.close_after(.SimpleString("OK")),
+        "SELECT" => {
+            if argument_count != 2 { return wrong_arity("select") }
+            let database_index = parse_database_index(arguments[1]) catch {
+                Error.NotInteger => return error_outcome("ERR value is not an integer or out of range"),
+                Error.IndexOutOfRange => return error_outcome("ERR DB index is out of range"),
+                error => return error_outcome("$error"),
+            }
+            session.selected_database = database_index
+            ok_outcome()
+        },
+        "DBSIZE" => {
+            if argument_count != 1 { return wrong_arity("dbsize") }
+            integer_outcome(database_size(mut store, session.selected_database))
+        },
+        "FLUSHDB" => {
+            if argument_count > 2 { return wrong_arity("flushdb") }
+            flush_database(mut store, session.selected_database)
+            record_mutation(session.selected_database, arguments)
+            ok_outcome()
+        },
+        "FLUSHALL" => {
+            if argument_count > 2 { return wrong_arity("flushall") }
+            flush_all(mut store)
+            Journal.truncate() ?? ()
+            ok_outcome()
+        },
+        "SWAPDB" => {
+            if argument_count != 3 { return wrong_arity("swapdb") }
+            let first_database = parse_database_index(arguments[1]) catch {
+                Error.NotInteger => return error_outcome("ERR invalid first DB index"),
+                Error.IndexOutOfRange => return error_outcome("ERR DB index is out of range"),
+                error => return error_outcome("$error"),
+            }
+            let second_database = parse_database_index(arguments[2]) catch {
+                Error.NotInteger => return error_outcome("ERR invalid second DB index"),
+                Error.IndexOutOfRange => return error_outcome("ERR DB index is out of range"),
+                error => return error_outcome("$error"),
+            }
+            if first_database != second_database {
+                let first_entries = std.mem.take(mut store.databases[first_database].entries)
+                let second_entries = std.mem.take(mut store.databases[second_database].entries)
+                store.databases[first_database].entries = move second_entries
+                store.databases[second_database].entries = move first_entries
+            }
+            record_mutation(0, arguments)
+            ok_outcome()
+        },
+        "TIME" => {
+            if argument_count != 1 { return wrong_arity("time") }
+            let now_ns = std.sys.Clock.wall().ns
+            let seconds = now_ns / 1_000_000_000
+            let micros = (now_ns % 1_000_000_000) / 1_000
+            let seconds_text = ""
+            std.text.push_i64(mut seconds_text, seconds)
+            let micros_text = ""
+            std.text.push_i64(mut micros_text, if micros < 0 { 0 } else { micros })
+            CommandOutcome.keep_open(.Array([.BulkString(seconds_text), .BulkString(micros_text)]))
+        },
+        "CLIENT" => {
+            if argument_count < 2 { return wrong_arity("client") }
+            match upper_ascii(arguments[1]) {
+                "SETNAME" => {
+                    if argument_count != 3 { return wrong_arity("client|setname") }
+                    session.client_name = std.text.from_utf8_lossy(arguments[2])
+                    ok_outcome()
+                },
+                "GETNAME" => {
+                    if argument_count != 2 { return wrong_arity("client|getname") }
+                    if session.client_name.is_empty() {
+                        CommandOutcome.keep_open(.NullBulk)
+                    } else {
+                        CommandOutcome.keep_open(.BulkString(session.client_name.clone()))
+                    }
+                },
+                "ID" => integer_outcome(1),
+                _ => ok_outcome(),
+            }
+        },
+        "COMMAND" => {
+            if argument_count >= 2 && upper_ascii(arguments[1]) == "COUNT" {
+                integer_outcome(98)
+            } else {
+                CommandOutcome.keep_open(.Array([]))
+            }
+        },
+        "INFO" => {
+            let info = "# Server\r\nredis_version:7.2.0\r\nbleeds_version:0.1.0\r\n# Clients\r\nconnected_clients:1\r\n# Stats\r\nexpired_keys:${store.expired_keys}\r\nexpired_keys_active:${store.expired_keys_active}\r\n"
+            CommandOutcome.keep_open(.BulkString(info))
+        },
+        "CONFIG" => {
+            if argument_count < 2 { return wrong_arity("config") }
+            let subcommand = upper_ascii(arguments[1])
+            match subcommand {
+                "RESETSTAT" => {
+                    store.expired_keys = 0
+                    store.expired_keys_active = 0
+                    ok_outcome()
+                },
+                "GET" => {
+                    if argument_count < 3 { return wrong_arity("config|get") }
+                    let pattern = arguments[2]
+                    let pairs: Vec<Reply> = []
+                    let keys = store.config.keys_view()
+                    let values = store.config.values_view()
+                    for index in 0..keys.len() {
+                        if matches_glob(pattern, std.bytes.of_str(keys[index])) {
+                            pairs.push(.BulkString(keys[index].clone()))
+                            pairs.push(.BulkString(values[index].clone()))
+                        }
+                    }
+                    CommandOutcome.keep_open(.Array(move pairs))
+                },
+                "SET" => {
+                    if argument_count < 4 || argument_count % 2 != 0 { return wrong_arity("config|set") }
+                    let index: u64 = 2
+                    while index + 1 < argument_count {
+                        let parameter = lower_ascii(arguments[index])
+                        let value = std.text.from_utf8_lossy(arguments[index + 1])
+                        store.config.insert(move parameter, move value)
+                        index += 2
+                    }
+                    ok_outcome()
+                },
+                _ => error_outcome("ERR unknown subcommand '$subcommand'"),
+            }
+        },
+        "FUNCTION" | "SCRIPT" | "WATCH" | "UNWATCH" => ok_outcome(),
+        "HELLO" => {
+            if argument_count >= 2 && upper_ascii(arguments[1]) != "2" {
+                return error_outcome("NOPROTO unsupported protocol version")
+            }
+            let pairs: Vec<Reply> = [
+                .BulkString("server"), .BulkString("bleeds"),
+                .BulkString("version"), .BulkString("0.1.0"),
+                .BulkString("proto"), .Integer(2),
+                .BulkString("id"), .Integer(1),
+                .BulkString("mode"), .BulkString("standalone"),
+                .BulkString("role"), .BulkString("master"),
+                .BulkString("modules"), .Array([]),
+            ]
+            CommandOutcome.keep_open(.Array(move pairs))
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic Keyspace & Expiration Commands
+// ---------------------------------------------------------------------------
+
+priv fn resolve_expire_condition(
+    only_nx: bool,
+    only_xx: bool,
+    only_gt: bool,
+    only_lt: bool,
+) -> Result<ExpireCondition, str> {
+    if only_nx && (only_xx || only_gt || only_lt) {
+        return .Err("ERR NX and XX, GT or LT options at the same time are not compatible")
+    }
+    if only_gt && only_lt {
+        return .Err("ERR GT and LT options at the same time are not compatible")
+    }
+    if only_nx {
+        .Ok(.IfAbsent)
+    } else if only_xx && only_gt {
+        .Ok(.IfPresentAndGreater)
+    } else if only_xx && only_lt {
+        .Ok(.IfPresentAndLess)
+    } else if only_xx {
+        .Ok(.IfPresent)
+    } else if only_gt {
+        .Ok(.IfGreater)
+    } else if only_lt {
+        .Ok(.IfLess)
+    } else {
+        .Ok(.Always)
+    }
+}
+
+priv fn handle_keyspace(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "DEL" | "UNLINK" => {
+            if argument_count < 2 { return wrong_arity("del") }
+            let removed = delete_keys(mut store, database, arguments[1..argument_count])
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "EXISTS" | "TOUCH" => {
+            if argument_count < 2 { return wrong_arity("exists") }
+            integer_outcome(count_existing(mut store, database, arguments[1..argument_count]))
+        },
+        "TYPE" => {
+            if argument_count != 2 { return wrong_arity("type") }
+            CommandOutcome.keep_open(.SimpleString(key_type(mut store, database, arguments[1])))
+        },
+        "KEYS" => {
+            if argument_count != 2 { return wrong_arity("keys") }
+            let keys = matching_keys(mut store, database, arguments[1])
+            CommandOutcome.keep_open(bytes_array_reply(keys))
+        },
+        "SCAN" => {
+            if argument_count < 2 { return wrong_arity("scan") }
+            let _ = parse_redis_i64(arguments[1])?
+            let pattern: Vec<u8> = b"*"
+            let index: u64 = 2
+            while index < argument_count {
+                let option = upper_ascii(arguments[index])
+                if option == "MATCH" && index + 1 < argument_count {
+                    pattern = arguments[index + 1].clone()
+                    index += 2
+                } else if option == "COUNT" && index + 1 < argument_count {
+                    let _ = parse_redis_i64(arguments[index + 1])?
+                    index += 2
+                } else if option == "TYPE" && index + 1 < argument_count {
+                    index += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let keys = matching_keys(mut store, database, pattern)
+            CommandOutcome.keep_open(.Array([.BulkString("0"), bytes_array_reply(keys)]))
+        },
+        "RANDOMKEY" => {
+            if argument_count != 1 { return wrong_arity("randomkey") }
+            match random_key(mut store, database) {
+                .Some(key) => CommandOutcome.keep_open(.BulkBytes(move key)),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "RENAME" | "RENAMENX" => {
+            if argument_count != 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let only_nx = name == "RENAMENX"
+            let renamed = rename_key(mut store, database, arguments[1], arguments[2], only_nx)?
+            if renamed { record_mutation(database, arguments) }
+            if only_nx { integer_outcome(if renamed { 1 } else { 0 }) } else { ok_outcome() }
+        },
+        "MOVE" => {
+            if argument_count != 3 { return wrong_arity("move") }
+            let target_database = parse_database_index(arguments[2]) catch {
+                Error.NotInteger => return error_outcome("ERR value is not an integer or out of range"),
+                Error.IndexOutOfRange => return error_outcome("ERR DB index is out of range"),
+                error => return error_outcome("$error"),
+            }
+            let moved = move_key(mut store, database, target_database, arguments[1])
+            if moved { record_mutation(database, arguments) }
+            integer_outcome(if moved { 1 } else { 0 })
+        },
+        "COPY" => {
+            if argument_count < 3 { return wrong_arity("copy") }
+            let target_database = database
+            let replace_existing = false
+            let index: u64 = 3
+            while index < argument_count {
+                let option = upper_ascii(arguments[index])
+                if option == "DB" && index + 1 < argument_count {
+                    target_database = parse_database_index(arguments[index + 1]) catch {
+                        Error.NotInteger => return error_outcome("ERR value is not an integer or out of range"),
+                        Error.IndexOutOfRange => return error_outcome("ERR DB index is out of range"),
+                        error => return error_outcome("$error"),
+                    }
+                    index += 2
+                } else if option == "REPLACE" {
+                    replace_existing = true
+                    index += 1
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let copied = copy_key(mut store, database, target_database, arguments[1], arguments[2], replace_existing)
+            if copied { record_mutation(database, arguments) }
+            integer_outcome(if copied { 1 } else { 0 })
+        },
+        "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let amount = parse_redis_i64(arguments[2])?
+            let only_nx = false
+            let only_xx = false
+            let only_gt = false
+            let only_lt = false
+            for option_index in 3..argument_count {
+                let flag = upper_ascii(arguments[option_index])
+                match flag {
+                    "NX" => only_nx = true,
+                    "XX" => only_xx = true,
+                    "GT" => only_gt = true,
+                    "LT" => only_lt = true,
+                    _ => return error_outcome("ERR Unsupported option $flag"),
+                }
+            }
+            let condition = match resolve_expire_condition(only_nx, only_xx, only_gt, only_lt) {
+                .Ok(resolved) => resolved,
+                .Err(message) => return error_outcome(message),
+            }
+            let now_ms = current_time_ms()
+            let .Some(deadline_ms) = compute_expire_deadline_ms(now_ms, name, amount) else {
+                let lower = lower_ascii(arguments[0])
+                return error_outcome("ERR invalid expire time in '$lower' command")
+            }
+            let applied = set_expire_at(mut store, database, arguments[1], deadline_ms, condition)
+            if applied {
+                let absolute_arguments: Vec<Vec<u8>> = [b"PEXPIREAT", arguments[1].clone(), format_i64_bytes(deadline_ms)]
+                record_mutation(database, absolute_arguments)
+            }
+            integer_outcome(if applied { 1 } else { 0 })
+        },
+        "TTL" => {
+            if argument_count != 2 { return wrong_arity("ttl") }
+            integer_outcome(ttl_seconds(mut store, database, arguments[1]))
+        },
+        "PTTL" => {
+            if argument_count != 2 { return wrong_arity("pttl") }
+            integer_outcome(pttl_ms(mut store, database, arguments[1]))
+        },
+        "PEXPIRETIME" => {
+            if argument_count != 2 { return wrong_arity("pexpiretime") }
+            integer_outcome(pexpiretime_ms(mut store, database, arguments[1]))
+        },
+        "EXPIRETIME" => {
+            if argument_count != 2 { return wrong_arity("expiretime") }
+            let milliseconds = pexpiretime_ms(mut store, database, arguments[1])
+            integer_outcome(if milliseconds < 0 { milliseconds } else { milliseconds / 1000 })
+        },
+        "PERSIST" => {
+            if argument_count != 2 { return wrong_arity("persist") }
+            let persisted = persist_key(mut store, database, arguments[1])
+            if persisted { record_mutation(database, arguments) }
+            integer_outcome(if persisted { 1 } else { 0 })
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String Commands
+// ---------------------------------------------------------------------------
+
+priv fn handle_string(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "GET" => {
+            if argument_count != 2 { return wrong_arity("get") }
+            match get_string(mut store, database, arguments[1])? {
+                .Some(bytes) => CommandOutcome.keep_open(.BulkBytes(move bytes)),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "SET" => {
+            if argument_count < 3 { return wrong_arity("set") }
+            let options = SetOptions {}
+            let has_expiry = false
+            let now_ms = current_time_ms()
+            let index: u64 = 3
+            while index < argument_count {
+                let option = upper_ascii(arguments[index])
+                if option == "NX" {
+                    if options.existence is .OnlyPresent { fail Error.SyntaxError }
+                    options.existence = .OnlyAbsent
+                    index += 1
+                } else if option == "XX" {
+                    if options.existence is .OnlyAbsent { fail Error.SyntaxError }
+                    options.existence = .OnlyPresent
+                    index += 1
+                } else if option == "GET" {
+                    options.return_old = true
+                    index += 1
+                } else if option == "KEEPTTL" {
+                    if has_expiry { fail Error.SyntaxError }
+                    options.keep_ttl = true
+                    has_expiry = true
+                    index += 1
+                } else if option == "EX" || option == "PX" || option == "EXAT" || option == "PXAT" {
+                    if has_expiry || index + 1 >= argument_count { fail Error.SyntaxError }
+                    let raw = parse_redis_i64(arguments[index + 1])?
+                    if raw <= 0 { return error_outcome("ERR invalid expire time in 'set' command") }
+                    let .Some(deadline) = compute_expire_deadline_ms(now_ms, option, raw) else {
+                        return error_outcome("ERR invalid expire time in 'set' command")
+                    }
+                    options.expire_at_ms = .Some(deadline)
+                    has_expiry = true
+                    index += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let outcome = set_string(mut store, database, arguments[1], arguments[2].clone(), options)?
+            if outcome.applied {
+                match options.expire_at_ms {
+                    .Some(deadline) => {
+                        let aof_arguments: Vec<Vec<u8>> = [
+                            b"SET", arguments[1].clone(), arguments[2].clone(), b"PXAT", format_i64_bytes(deadline),
+                        ]
+                        record_mutation(database, aof_arguments)
+                    },
+                    .None => {
+                        let aof_arguments: Vec<Vec<u8>> = if options.keep_ttl {
+                            [b"SET", arguments[1].clone(), arguments[2].clone(), b"KEEPTTL"]
+                        } else {
+                            [b"SET", arguments[1].clone(), arguments[2].clone()]
+                        }
+                        record_mutation(database, aof_arguments)
+                    },
+                }
+            }
+            if options.return_old {
+                match move outcome.previous_value {
+                    .Some(previous) => CommandOutcome.keep_open(.BulkBytes(move previous)),
+                    .None => CommandOutcome.keep_open(.NullBulk),
+                }
+            } else if outcome.applied {
+                ok_outcome()
+            } else {
+                CommandOutcome.keep_open(.NullBulk)
+            }
+        },
+        "SETNX" => {
+            if argument_count != 3 { return wrong_arity("setnx") }
+            let options = SetOptions { existence: .OnlyAbsent }
+            let outcome = set_string(mut store, database, arguments[1], arguments[2].clone(), options)?
+            if outcome.applied { record_mutation(database, arguments) }
+            integer_outcome(if outcome.applied { 1 } else { 0 })
+        },
+        "SETEX" | "PSETEX" => {
+            if argument_count != 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let amount = parse_redis_i64(arguments[2])?
+            if amount <= 0 {
+                let lower = lower_ascii(arguments[0])
+                return error_outcome("ERR invalid expire time in '$lower' command")
+            }
+            let now_ms = current_time_ms()
+            let unit = if name == "SETEX" { "EX" } else { "PX" }
+            let .Some(deadline) = compute_expire_deadline_ms(now_ms, unit, amount) else {
+                let lower = lower_ascii(arguments[0])
+                return error_outcome("ERR invalid expire time in '$lower' command")
+            }
+            let options = SetOptions { expire_at_ms: .Some(deadline) }
+            let _ = set_string(mut store, database, arguments[1], arguments[3].clone(), options)?
+            let aof_arguments: Vec<Vec<u8>> = [b"SET", arguments[1].clone(), arguments[3].clone(), b"PXAT", format_i64_bytes(deadline)]
+            record_mutation(database, aof_arguments)
+            ok_outcome()
+        },
+        "GETSET" => {
+            if argument_count != 3 { return wrong_arity("getset") }
+            let options = SetOptions { return_old: true }
+            let outcome = set_string(mut store, database, arguments[1], arguments[2].clone(), options)?
+            record_mutation(database, [b"SET", arguments[1].clone(), arguments[2].clone()])
+            match move outcome.previous_value {
+                .Some(previous) => CommandOutcome.keep_open(.BulkBytes(move previous)),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "GETDEL" => {
+            if argument_count != 2 { return wrong_arity("getdel") }
+            match get_string(mut store, database, arguments[1])? {
+                .Some(bytes) => {
+                    let _ = delete_keys(mut store, database, [arguments[1].clone()])
+                    record_mutation(database, [b"DEL", arguments[1].clone()])
+                    CommandOutcome.keep_open(.BulkBytes(move bytes))
+                },
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "GETEX" => {
+            if argument_count < 2 { return wrong_arity("getex") }
+            let found = get_string(mut store, database, arguments[1])?
+            let now_ms = current_time_ms()
+            let persist = false
+            let new_deadline: Option<i64> = .None
+            if argument_count == 3 {
+                if upper_ascii(arguments[2]) == "PERSIST" {
+                    persist = true
+                } else {
+                    fail Error.SyntaxError
+                }
+            } else if argument_count == 4 {
+                let option = upper_ascii(arguments[2])
+                if option != "EX" && option != "PX" && option != "EXAT" && option != "PXAT" {
+                    fail Error.SyntaxError
+                }
+                let raw = parse_redis_i64(arguments[3])?
+                if raw <= 0 { return error_outcome("ERR invalid expire time in 'getex' command") }
+                let .Some(deadline) = compute_expire_deadline_ms(now_ms, option, raw) else {
+                    return error_outcome("ERR invalid expire time in 'getex' command")
+                }
+                new_deadline = .Some(deadline)
+            } else if argument_count != 2 {
+                fail Error.SyntaxError
+            }
+            match move found {
+                .Some(bytes) => {
+                    if persist {
+                        let _ = persist_key(mut store, database, arguments[1])
+                        record_mutation(database, [b"PERSIST", arguments[1].clone()])
+                    } else if new_deadline is .Some(deadline) {
+                        let _ = set_expire_at(mut store, database, arguments[1], deadline, .Always)
+                        record_mutation(database, [b"PEXPIREAT", arguments[1].clone(), format_i64_bytes(deadline)])
+                    }
+                    CommandOutcome.keep_open(.BulkBytes(move bytes))
+                },
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "MGET" => {
+            if argument_count < 2 { return wrong_arity("mget") }
+            let replies: Vec<Reply> = Vec.with_capacity(argument_count - 1)
+            for index in 1..argument_count {
+                let value = get_string(mut store, database, arguments[index]) catch {
+                    Error.WrongType => .None,
+                    other => fail other,
+                }
+                match move value {
+                    .Some(bytes) => replies.push(.BulkBytes(move bytes)),
+                    .None => replies.push(.NullBulk),
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "MSET" => {
+            if argument_count < 3 || argument_count % 2 == 0 { return wrong_arity("mset") }
+            let index: u64 = 1
+            while index + 1 < argument_count {
+                let _ = set_string(mut store, database, arguments[index], arguments[index + 1].clone(), SetOptions {})?
+                index += 2
+            }
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
+        "MSETNX" => {
+            if argument_count < 3 || argument_count % 2 == 0 { return wrong_arity("msetnx") }
+            let index: u64 = 1
+            while index + 1 < argument_count {
+                if ensure_live(mut store, database, arguments[index]) {
+                    return integer_outcome(0)
+                }
+                index += 2
+            }
+            let write_index: u64 = 1
+            while write_index + 1 < argument_count {
+                let _ = set_string(mut store, database, arguments[write_index], arguments[write_index + 1].clone(), SetOptions {})?
+                write_index += 2
+            }
+            record_mutation(database, arguments)
+            integer_outcome(1)
+        },
+        "MSETEX" => {
+            if argument_count < 4 { return wrong_arity("msetex") }
+            let raw_numkeys = parse_redis_i64(arguments[1]) catch {
+                Error.NotInteger => return error_outcome("ERR invalid numkeys value"),
+                error => return error_outcome("$error"),
+            }
+            if raw_numkeys <= 0 || raw_numkeys > 2_147_483_647 {
+                return error_outcome("ERR invalid numkeys value")
+            }
+            let max_pairs = (argument_count - 2) / 2
+            if raw_numkeys.to_u64() > max_pairs {
+                return error_outcome("ERR wrong number of key-value pairs")
+            }
+            let pair_count = raw_numkeys.to_u64()
+            let options = SetOptions {}
+            let expire_unit = ""
+            let now_ms = current_time_ms()
+            let index = 2 + pair_count * 2
+            while index < argument_count {
+                let option = upper_ascii(arguments[index])
+                if option == "NX" {
+                    if options.existence is .OnlyPresent { fail Error.SyntaxError }
+                    options.existence = .OnlyAbsent
+                    index += 1
+                } else if option == "XX" {
+                    if options.existence is .OnlyAbsent { fail Error.SyntaxError }
+                    options.existence = .OnlyPresent
+                    index += 1
+                } else if option == "KEEPTTL" {
+                    if !expire_unit.is_empty() && expire_unit != "KEEPTTL" { fail Error.SyntaxError }
+                    options.keep_ttl = true
+                    expire_unit = "KEEPTTL"
+                    index += 1
+                } else if option == "EX" || option == "PX" || option == "EXAT" || option == "PXAT" {
+                    if (!expire_unit.is_empty() && expire_unit != option) || index + 1 >= argument_count {
+                        fail Error.SyntaxError
+                    }
+                    let raw = parse_redis_i64(arguments[index + 1])?
+                    if raw <= 0 { return error_outcome("ERR invalid expire time in 'msetex' command") }
+                    let .Some(deadline) = compute_expire_deadline_ms(now_ms, option, raw) else {
+                        return error_outcome("ERR invalid expire time in 'msetex' command")
+                    }
+                    options.expire_at_ms = .Some(deadline)
+                    expire_unit = option
+                    index += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            if !(options.existence is .Any) {
+                for pair_index in 0..pair_count {
+                    let key_live = ensure_live(mut store, database, arguments[2 + pair_index * 2])
+                    if options.existence is .OnlyAbsent && key_live { return integer_outcome(0) }
+                    if options.existence is .OnlyPresent && !key_live { return integer_outcome(0) }
+                }
+            }
+            let write_options = SetOptions { keep_ttl: options.keep_ttl, expire_at_ms: options.expire_at_ms }
+            for pair_index in 0..pair_count {
+                let _ = set_string(
+                    mut store,
+                    database,
+                    arguments[2 + pair_index * 2],
+                    arguments[3 + pair_index * 2].clone(),
+                    write_options,
+                )?
+            }
+            record_mutation(database, arguments)
+            integer_outcome(1)
+        },
+        "APPEND" => {
+            if argument_count != 3 { return wrong_arity("append") }
+            let new_len = append_string(mut store, database, arguments[1], arguments[2])?
+            record_mutation(database, arguments)
+            integer_outcome(new_len.to_i64())
+        },
+        "STRLEN" => {
+            if argument_count != 2 { return wrong_arity("strlen") }
+            integer_outcome(string_len(mut store, database, arguments[1])?.to_i64())
+        },
+        "GETRANGE" | "SUBSTR" => {
+            if argument_count != 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let start = parse_redis_i64(arguments[2])?
+            let stop = parse_redis_i64(arguments[3])?
+            let slice = get_range(mut store, database, arguments[1], start, stop)?
+            CommandOutcome.keep_open(.BulkBytes(move slice))
+        },
+        "SETRANGE" => {
+            if argument_count != 4 { return wrong_arity("setrange") }
+            let raw_offset = parse_redis_i64(arguments[2])?
+            if raw_offset < 0 { return error_outcome("ERR offset is out of range") }
+            let new_len = set_range(mut store, database, arguments[1], raw_offset.to_u64(), arguments[3])?
+            record_mutation(database, arguments)
+            integer_outcome(new_len.to_i64())
+        },
+        "SETBIT" => {
+            if argument_count != 4 { return wrong_arity("setbit") }
+            let raw_offset = parse_redis_i64(arguments[2])?
+            if raw_offset < 0 || raw_offset >= 4_294_967_296 {
+                return error_outcome("ERR bit offset is not an integer or out of range")
+            }
+            let raw_bit = parse_redis_i64(arguments[3])?
+            if raw_bit != 0 && raw_bit != 1 {
+                return error_outcome("ERR bit is not an integer or out of range")
+            }
+            let previous_bit = set_bit(mut store, database, arguments[1], raw_offset.to_u64(), raw_bit.to_u8())?
+            record_mutation(database, arguments)
+            integer_outcome(previous_bit)
+        },
+        "GETBIT" => {
+            if argument_count != 3 { return wrong_arity("getbit") }
+            let raw_offset = parse_redis_i64(arguments[2])?
+            if raw_offset < 0 || raw_offset >= 4_294_967_296 {
+                return error_outcome("ERR bit offset is not an integer or out of range")
+            }
+            integer_outcome(get_bit(mut store, database, arguments[1], raw_offset.to_u64())?)
+        },
+        "LCS" => {
+            if argument_count < 3 { return wrong_arity("lcs") }
+            let want_len = false
+            let want_idx = false
+            let with_match_len = false
+            let min_match_len: u64 = 0
+            let index: u64 = 3
+            while index < argument_count {
+                let option = upper_ascii(arguments[index])
+                if option == "LEN" {
+                    want_len = true
+                    index += 1
+                } else if option == "IDX" {
+                    want_idx = true
+                    index += 1
+                } else if option == "WITHMATCHLEN" {
+                    with_match_len = true
+                    index += 1
+                } else if option == "MINMATCHLEN" && index + 1 < argument_count {
+                    let raw = parse_redis_i64(arguments[index + 1])?
+                    min_match_len = if raw < 0 { 0 } else { raw.to_u64() }
+                    index += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            if want_len && want_idx {
+                return error_outcome("ERR If you want both the length and indexes, please just use IDX.")
+            }
+            let first = get_string(mut store, database, arguments[1])? ?? []
+            let second = get_string(mut store, database, arguments[2])? ?? []
+            let lcs = compute_lcs(first, second, min_match_len)
+            if want_len {
+                integer_outcome(lcs.total_length.to_i64())
+            } else if want_idx {
+                let match_replies: Vec<Reply> = []
+                for item in lcs.matches {
+                    let range_pair: Vec<Reply> = [
+                        .Array([.Integer(item.first_start.to_i64()), .Integer(item.first_end.to_i64())]),
+                        .Array([.Integer(item.second_start.to_i64()), .Integer(item.second_end.to_i64())]),
+                    ]
+                    if with_match_len {
+                        range_pair.push(.Integer((item.first_end - item.first_start + 1).to_i64()))
+                    }
+                    match_replies.push(.Array(move range_pair))
+                }
+                CommandOutcome.keep_open(.Array([
+                    .BulkString("matches"),
+                    .Array(move match_replies),
+                    .BulkString("len"),
+                    .Integer(lcs.total_length.to_i64()),
+                ]))
+            } else {
+                CommandOutcome.keep_open(.BulkBytes(move lcs.subsequence))
+            }
+        },
+        "INCR" => {
+            if argument_count != 2 { return wrong_arity("incr") }
+            let next = increment_by(mut store, database, arguments[1], 1)?
+            record_mutation(database, arguments)
+            integer_outcome(next)
+        },
+        "DECR" => {
+            if argument_count != 2 { return wrong_arity("decr") }
+            let next = increment_by(mut store, database, arguments[1], -1)?
+            record_mutation(database, arguments)
+            integer_outcome(next)
+        },
+        "INCRBY" => {
+            if argument_count != 3 { return wrong_arity("incrby") }
+            let delta = parse_redis_i64(arguments[2])?
+            let next = increment_by(mut store, database, arguments[1], delta)?
+            record_mutation(database, arguments)
+            integer_outcome(next)
+        },
+        "DECRBY" => {
+            if argument_count != 3 { return wrong_arity("decrby") }
+            let raw = parse_redis_i64(arguments[2])?
+            let delta = std.i64.checked_neg(raw) catch { std.Overflow => fail Error.IntegerOverflow }
+            let next = increment_by(mut store, database, arguments[1], delta)?
+            record_mutation(database, arguments)
+            integer_outcome(next)
+        },
+        "INCRBYFLOAT" => {
+            if argument_count != 3 { return wrong_arity("incrbyfloat") }
+            let delta = parse_redis_f64(arguments[2], false)?
+            let formatted = increment_by_float(mut store, database, arguments[1], delta)?
+            record_mutation(database, arguments)
+            CommandOutcome.keep_open(.BulkBytes(move formatted))
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// List Commands
+// ---------------------------------------------------------------------------
+
+priv fn handle_list(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "LPUSH" | "RPUSH" | "LPUSHX" | "RPUSHX" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let side = if name == "LPUSH" || name == "LPUSHX" { ListSide.Left } else { ListSide.Right }
+            let push_options = ListPushOptions { side: side, only_if_exists: name == "LPUSHX" || name == "RPUSHX" }
+            let new_len = list_push(mut store, database, arguments[1], arguments[2..argument_count], push_options)?
+            if new_len > 0 { record_mutation(database, arguments) }
+            integer_outcome(new_len)
+        },
+        "LPOP" | "RPOP" => {
+            if argument_count < 2 || argument_count > 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let side = if name == "LPOP" { ListSide.Left } else { ListSide.Right }
+            if argument_count == 2 {
+                match list_pop(mut store, database, arguments[1], side, 1)? {
+                    .None => CommandOutcome.keep_open(.NullBulk),
+                    .Some(popped) => {
+                        if popped.len() == 0 {
+                            CommandOutcome.keep_open(.NullBulk)
+                        } else {
+                            record_mutation(database, arguments)
+                            CommandOutcome.keep_open(.BulkBytes(popped[0].clone()))
+                        }
+                    },
+                }
+            } else {
+                let raw_count = parse_redis_i64(arguments[2])?
+                if raw_count < 0 { return error_outcome("ERR value is out of range, must be positive") }
+                match list_pop(mut store, database, arguments[1], side, raw_count.to_u64())? {
+                    .None => CommandOutcome.keep_open(.NullArray),
+                    .Some(popped) => {
+                        if popped.len() > 0 { record_mutation(database, arguments) }
+                        CommandOutcome.keep_open(bytes_array_reply(popped))
+                    },
+                }
+            }
+        },
+        "LLEN" => {
+            if argument_count != 2 { return wrong_arity("llen") }
+            integer_outcome(list_len(mut store, database, arguments[1])?)
+        },
+        "LRANGE" => {
+            if argument_count != 4 { return wrong_arity("lrange") }
+            let start = parse_redis_i64(arguments[2])?
+            let stop = parse_redis_i64(arguments[3])?
+            let items = list_range(mut store, database, arguments[1], start, stop)?
+            CommandOutcome.keep_open(bytes_array_reply(items))
+        },
+        "LINDEX" => {
+            if argument_count != 3 { return wrong_arity("lindex") }
+            let position = parse_redis_i64(arguments[2])?
+            match list_index(mut store, database, arguments[1], position)? {
+                .Some(element) => CommandOutcome.keep_open(.BulkBytes(move element)),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "LSET" => {
+            if argument_count != 4 { return wrong_arity("lset") }
+            let position = parse_redis_i64(arguments[2])?
+            list_set(mut store, database, arguments[1], position, arguments[3].clone())?
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
+        "LTRIM" => {
+            if argument_count != 4 { return wrong_arity("ltrim") }
+            let start = parse_redis_i64(arguments[2])?
+            let stop = parse_redis_i64(arguments[3])?
+            list_trim(mut store, database, arguments[1], start, stop)?
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
+        "LREM" => {
+            if argument_count != 4 { return wrong_arity("lrem") }
+            let count = parse_redis_i64(arguments[2])?
+            let removed = list_rem(mut store, database, arguments[1], count, arguments[3])?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "LINSERT" => {
+            if argument_count != 5 { return wrong_arity("linsert") }
+            let placement = match upper_ascii(arguments[2]) {
+                "BEFORE" => InsertPlacement.Before,
+                "AFTER" => InsertPlacement.After,
+                _ => fail Error.SyntaxError,
+            }
+            let result = list_insert(mut store, database, arguments[1], placement, arguments[3], arguments[4].clone())?
+            if result > 0 { record_mutation(database, arguments) }
+            integer_outcome(result)
+        },
+        "LPOS" => {
+            if argument_count < 3 { return wrong_arity("lpos") }
+            let rank: i64 = 1
+            let has_count = false
+            let count: u64 = 1
+            let max_comparisons: u64 = 0
+            let index: u64 = 3
+            while index < argument_count {
+                let option = upper_ascii(arguments[index])
+                if option == "RANK" && index + 1 < argument_count {
+                    rank = parse_redis_i64(arguments[index + 1])?
+                    if rank == 0 {
+                        return error_outcome("ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list")
+                    }
+                    if rank == std.i64.MIN {
+                        return error_outcome("ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807")
+                    }
+                    index += 2
+                } else if option == "COUNT" && index + 1 < argument_count {
+                    let raw = parse_redis_i64(arguments[index + 1])?
+                    if raw < 0 { return error_outcome("ERR COUNT can't be negative") }
+                    has_count = true
+                    count = raw.to_u64()
+                    index += 2
+                } else if option == "MAXLEN" && index + 1 < argument_count {
+                    let raw = parse_redis_i64(arguments[index + 1])?
+                    if raw < 0 { return error_outcome("ERR MAXLEN can't be negative") }
+                    max_comparisons = raw.to_u64()
+                    index += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let max_matches = if has_count { count } else { 1 }
+            let matches = list_pos(mut store, database, arguments[1], arguments[2], rank, max_matches, max_comparisons)?
+            if has_count {
+                CommandOutcome.keep_open(.Array([Reply.Integer(position) for position in matches]))
+            } else if matches.len() == 0 {
+                CommandOutcome.keep_open(.NullBulk)
+            } else {
+                integer_outcome(matches[0])
+            }
+        },
+        "RPOPLPUSH" => {
+            if argument_count != 3 { return wrong_arity("rpoplpush") }
+            match list_move(mut store, database, arguments[1], arguments[2], .Right, .Left)? {
+                .Some(element) => {
+                    record_mutation(database, arguments)
+                    CommandOutcome.keep_open(.BulkBytes(move element))
+                },
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "LMOVE" => {
+            if argument_count != 5 { return wrong_arity("lmove") }
+            let source_side = match upper_ascii(arguments[3]) {
+                "LEFT" => ListSide.Left,
+                "RIGHT" => ListSide.Right,
+                _ => fail Error.SyntaxError,
+            }
+            let destination_side = match upper_ascii(arguments[4]) {
+                "LEFT" => ListSide.Left,
+                "RIGHT" => ListSide.Right,
+                _ => fail Error.SyntaxError,
+            }
+            match list_move(mut store, database, arguments[1], arguments[2], source_side, destination_side)? {
+                .Some(element) => {
+                    record_mutation(database, arguments)
+                    CommandOutcome.keep_open(.BulkBytes(move element))
+                },
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hash Commands
+// ---------------------------------------------------------------------------
+
+priv fn handle_hash(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "HSET" | "HMSET" => {
+            if argument_count < 4 || argument_count % 2 != 0 { return wrong_arity(lower_ascii(arguments[0])) }
+            let pairs: Vec<(Vec<u8>, Vec<u8>)> = []
+            let index: u64 = 2
+            while index + 1 < argument_count {
+                pairs.push((arguments[index].clone(), arguments[index + 1].clone()))
+                index += 2
+            }
+            let added = hash_set(mut store, database, arguments[1], pairs, false)?
+            record_mutation(database, arguments)
+            if name == "HMSET" { ok_outcome() } else { integer_outcome(added) }
+        },
+        "HSETNX" => {
+            if argument_count != 4 { return wrong_arity("hsetnx") }
+            let added = hash_set(mut store, database, arguments[1], [(arguments[2].clone(), arguments[3].clone())], true)?
+            if added > 0 { record_mutation(database, arguments) }
+            integer_outcome(added)
+        },
+        "HGET" => {
+            if argument_count != 3 { return wrong_arity("hget") }
+            match hash_get(mut store, database, arguments[1], arguments[2])? {
+                .Some(value) => CommandOutcome.keep_open(.BulkBytes(move value)),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "HMGET" => {
+            if argument_count < 3 { return wrong_arity("hmget") }
+            let replies: Vec<Reply> = Vec.with_capacity(argument_count - 2)
+            for index in 2..argument_count {
+                match hash_get(mut store, database, arguments[1], arguments[index])? {
+                    .Some(value) => replies.push(.BulkBytes(move value)),
+                    .None => replies.push(.NullBulk),
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "HDEL" => {
+            if argument_count < 3 { return wrong_arity("hdel") }
+            let removed = hash_del(mut store, database, arguments[1], arguments[2..argument_count])?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "HEXISTS" => {
+            if argument_count != 3 { return wrong_arity("hexists") }
+            let exists = hash_get(mut store, database, arguments[1], arguments[2])? is .Some(_)
+            integer_outcome(if exists { 1 } else { 0 })
+        },
+        "HLEN" => {
+            if argument_count != 2 { return wrong_arity("hlen") }
+            integer_outcome(hash_len(mut store, database, arguments[1])?)
+        },
+        "HKEYS" => {
+            if argument_count != 2 { return wrong_arity("hkeys") }
+            CommandOutcome.keep_open(bytes_array_reply(hash_entries(mut store, database, arguments[1], .KeysOnly)?))
+        },
+        "HVALS" => {
+            if argument_count != 2 { return wrong_arity("hvals") }
+            CommandOutcome.keep_open(bytes_array_reply(hash_entries(mut store, database, arguments[1], .ValuesOnly)?))
+        },
+        "HGETALL" => {
+            if argument_count != 2 { return wrong_arity("hgetall") }
+            CommandOutcome.keep_open(bytes_array_reply(hash_entries(mut store, database, arguments[1], .KeysAndValues)?))
+        },
+        "HSTRLEN" => {
+            if argument_count != 3 { return wrong_arity("hstrlen") }
+            match hash_get(mut store, database, arguments[1], arguments[2])? {
+                .Some(value) => integer_outcome(value.len().to_i64()),
+                .None => integer_outcome(0),
+            }
+        },
+        "HINCRBY" => {
+            if argument_count != 4 { return wrong_arity("hincrby") }
+            let delta = parse_redis_i64(arguments[3])?
+            let updated = hash_incr_by(mut store, database, arguments[1], arguments[2], delta)?
+            record_mutation(database, arguments)
+            integer_outcome(updated)
+        },
+        "HINCRBYFLOAT" => {
+            if argument_count != 4 { return wrong_arity("hincrbyfloat") }
+            let delta = parse_redis_f64(arguments[3], false)?
+            let formatted = hash_incr_by_float(mut store, database, arguments[1], arguments[2], delta)?
+            record_mutation(database, arguments)
+            CommandOutcome.keep_open(.BulkBytes(move formatted))
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Set Commands
+// ---------------------------------------------------------------------------
+
+priv fn handle_set(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "SADD" | "SREM" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let members = arguments[2..argument_count]
+            let changed = if name == "SADD" {
+                set_add(mut store, database, arguments[1], members)?
+            } else {
+                set_rem(mut store, database, arguments[1], members)?
+            }
+            if changed > 0 { record_mutation(database, arguments) }
+            integer_outcome(changed)
+        },
+        "SISMEMBER" => {
+            if argument_count != 3 { return wrong_arity("sismember") }
+            let found = set_is_member(mut store, database, arguments[1], arguments[2])?
+            integer_outcome(if found { 1 } else { 0 })
+        },
+        "SMISMEMBER" => {
+            if argument_count < 3 { return wrong_arity("smismember") }
+            let replies: Vec<Reply> = Vec.with_capacity(argument_count - 2)
+            for index in 2..argument_count {
+                let found = set_is_member(mut store, database, arguments[1], arguments[index])?
+                replies.push(.Integer(if found { 1 } else { 0 }))
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "SMEMBERS" => {
+            if argument_count != 2 { return wrong_arity("smembers") }
+            CommandOutcome.keep_open(bytes_array_reply(set_members(mut store, database, arguments[1])?))
+        },
+        "SCARD" => {
+            if argument_count != 2 { return wrong_arity("scard") }
+            integer_outcome(set_card(mut store, database, arguments[1])?)
+        },
+        "SPOP" => {
+            if argument_count < 2 || argument_count > 3 { return wrong_arity("spop") }
+            if argument_count == 2 {
+                let popped = set_pop(mut store, database, arguments[1], 1)?
+                if popped.len() == 0 {
+                    CommandOutcome.keep_open(.NullBulk)
+                } else {
+                    record_mutation(database, [b"SREM", arguments[1].clone(), popped[0].clone()])
+                    CommandOutcome.keep_open(.BulkBytes(popped[0].clone()))
+                }
+            } else {
+                let raw = parse_redis_i64(arguments[2])?
+                if raw < 0 { fail Error.OutOfRange }
+                let popped = set_pop(mut store, database, arguments[1], raw.to_u64())?
+                if popped.len() > 0 {
+                    let srem_arguments: Vec<Vec<u8>> = [b"SREM", arguments[1].clone()]
+                    for item in popped { srem_arguments.push(item.clone()) }
+                    record_mutation(database, srem_arguments)
+                }
+                CommandOutcome.keep_open(bytes_array_reply(popped))
+            }
+        },
+        "SRANDMEMBER" => {
+            if argument_count < 2 || argument_count > 3 { return wrong_arity("srandmember") }
+            let members = set_members(mut store, database, arguments[1])?
+            if argument_count == 2 {
+                if members.len() == 0 {
+                    CommandOutcome.keep_open(.NullBulk)
+                } else {
+                    let pick = next_random_index(mut store, members.len())
+                    CommandOutcome.keep_open(.BulkBytes(members[pick].clone()))
+                }
+            } else {
+                let raw = parse_redis_i64(arguments[2])?
+                if raw == std.i64.MIN {
+                    return error_outcome("ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807")
+                }
+                if raw == 0 || members.len() == 0 {
+                    return CommandOutcome.keep_open(.Array([]))
+                }
+                let output: Vec<Vec<u8>> = []
+                if raw > 0 {
+                    let pool = members.clone()
+                    let take_count = std.num.min(raw.to_u64(), pool.len())
+                    for _ in 0..take_count {
+                        let pick = next_random_index(mut store, pool.len())
+                        let chosen = pool.swap_remove(pick) ?? b""
+                        output.push(move chosen)
+                    }
+                } else {
+                    let needed = raw.unsigned_abs()
+                    for _ in 0..needed {
+                        let pick = next_random_index(mut store, members.len())
+                        output.push(members[pick].clone())
+                    }
+                }
+                CommandOutcome.keep_open(bytes_array_reply(output))
+            }
+        },
+        "SMOVE" => {
+            if argument_count != 4 { return wrong_arity("smove") }
+            let moved = set_move(mut store, database, arguments[1], arguments[2], arguments[3])?
+            if moved { record_mutation(database, arguments) }
+            integer_outcome(if moved { 1 } else { 0 })
+        },
+        "SUNION" | "SINTER" | "SDIFF" => {
+            if argument_count < 2 { return wrong_arity(lower_ascii(arguments[0])) }
+            let operation = if name == "SUNION" {
+                SetOperation.Union
+            } else if name == "SINTER" {
+                SetOperation.Intersection
+            } else {
+                SetOperation.Difference
+            }
+            CommandOutcome.keep_open(bytes_array_reply(set_algebra(mut store, database, arguments[1..argument_count], operation)?))
+        },
+        "SUNIONSTORE" | "SINTERSTORE" | "SDIFFSTORE" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let operation = if name == "SUNIONSTORE" {
+                SetOperation.Union
+            } else if name == "SINTERSTORE" {
+                SetOperation.Intersection
+            } else {
+                SetOperation.Difference
+            }
+            let members = set_algebra(mut store, database, arguments[2..argument_count], operation)?
+            let count = set_store_result(mut store, database, arguments[1], members)
+            record_mutation(database, arguments)
+            integer_outcome(count)
+        },
+        "SINTERCARD" | "SUNIONCARD" | "SDIFFCARD" => {
+            if argument_count < 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let numkeys = parse_redis_i64(arguments[1]) catch {
+                Error.NotInteger => return error_outcome("ERR numkeys should be greater than 0"),
+                error => return error_outcome("$error"),
+            }
+            if numkeys <= 0 { return error_outcome("ERR numkeys should be greater than 0") }
+            let key_count = numkeys.to_u64()
+            if 2 + key_count > argument_count {
+                return error_outcome("ERR Number of keys can't be greater than number of args")
+            }
+            let limit: u64 = 0
+            let option_index = 2 + key_count
+            while option_index < argument_count {
+                let option = upper_ascii(arguments[option_index])
+                if option == "LIMIT" && option_index + 1 < argument_count {
+                    let parsed_limit = parse_redis_i64(arguments[option_index + 1]) catch {
+                        Error.NotInteger => return error_outcome("ERR LIMIT can't be negative"),
+                        error => return error_outcome("$error"),
+                    }
+                    if parsed_limit < 0 { return error_outcome("ERR LIMIT can't be negative") }
+                    limit = parsed_limit.to_u64()
+                    option_index += 2
+                } else if option == "APPROX" && (name == "SUNIONCARD" || name == "SDIFFCARD") {
+                    option_index += 1
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let operation = if name == "SUNIONCARD" {
+                SetOperation.Union
+            } else if name == "SINTERCARD" {
+                SetOperation.Intersection
+            } else {
+                SetOperation.Difference
+            }
+            let computed = set_algebra(mut store, database, arguments[2..2 + key_count], operation)?
+            let total = computed.len()
+            let capped = if limit > 0 && total > limit { limit } else { total }
+            integer_outcome(capped.to_i64())
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sorted Set (ZSet) Commands
+// ---------------------------------------------------------------------------
+
+priv fn zset_replies(entries: [ScoredMember], with_scores: bool) -> Reply {
+    let replies: Vec<Reply> = []
+    for index in 0..entries.len() {
+        replies.push(.BulkBytes(entries[index].member.clone()))
+        if with_scores {
+            replies.push(.BulkBytes(format_redis_f64(entries[index].score)))
+        }
+    }
+    .Array(move replies)
+}
+
+priv fn resolve_zadd_condition(
+    only_nx: bool,
+    only_xx: bool,
+    only_gt: bool,
+    only_lt: bool,
+) -> Result<ZAddCondition, str> {
+    if only_nx && only_xx {
+        return .Err("ERR XX and NX options at the same time are not compatible")
+    }
+    if ((only_gt || only_lt) && only_nx) || (only_gt && only_lt) {
+        return .Err("ERR GT, LT, and/or NX options at the same time are not compatible")
+    }
+    if only_nx {
+        .Ok(.IfAbsent)
+    } else if only_xx && only_gt {
+        .Ok(.IfPresentAndGreater)
+    } else if only_xx && only_lt {
+        .Ok(.IfPresentAndLess)
+    } else if only_xx {
+        .Ok(.IfPresent)
+    } else if only_gt {
+        .Ok(.IfGreater)
+    } else if only_lt {
+        .Ok(.IfLess)
+    } else {
+        .Ok(.Always)
+    }
+}
+
+priv fn handle_zset(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock, Journal } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "ZADD" => {
+            if argument_count < 4 { return wrong_arity("zadd") }
+            let only_nx = false
+            let only_xx = false
+            let only_gt = false
+            let only_lt = false
+            let return_changed = false
+            let increment = false
+            let index: u64 = 2
+            while index < argument_count {
+                match upper_ascii(arguments[index]) {
+                    "NX" => { only_nx = true; index += 1 },
+                    "XX" => { only_xx = true; index += 1 },
+                    "GT" => { only_gt = true; index += 1 },
+                    "LT" => { only_lt = true; index += 1 },
+                    "CH" => { return_changed = true; index += 1 },
+                    "INCR" => { increment = true; index += 1 },
+                    _ => break,
+                }
+            }
+            let condition = match resolve_zadd_condition(only_nx, only_xx, only_gt, only_lt) {
+                .Ok(resolved) => resolved,
+                .Err(message) => return error_outcome(message),
+            }
+            let remaining = argument_count - index
+            if remaining == 0 || remaining % 2 != 0 { fail Error.SyntaxError }
+            if increment && remaining != 2 {
+                return error_outcome("ERR INCR option supports a single increment-element pair")
+            }
+            let items: Vec<ScoredMember> = []
+            while index + 1 < argument_count {
+                let score = parse_redis_f64(arguments[index], true)?
+                items.push(ScoredMember { member: arguments[index + 1].clone(), score: score })
+                index += 2
+            }
+            let options = ZAddOptions { condition: condition, return_changed: return_changed, increment: increment }
+            let (count, increment_score) = zset_add(mut store, database, arguments[1], items, options)?
+            record_mutation(database, arguments)
+            if increment {
+                match increment_score {
+                    .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
+                    .None => CommandOutcome.keep_open(.NullBulk),
+                }
+            } else {
+                integer_outcome(count)
+            }
+        },
+        "ZREM" => {
+            if argument_count < 3 { return wrong_arity("zrem") }
+            let removed = zset_rem(mut store, database, arguments[1], arguments[2..argument_count])?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "ZSCORE" => {
+            if argument_count != 3 { return wrong_arity("zscore") }
+            match zset_score(mut store, database, arguments[1], arguments[2])? {
+                .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "ZMSCORE" => {
+            if argument_count < 3 { return wrong_arity("zmscore") }
+            let replies: Vec<Reply> = []
+            for index in 2..argument_count {
+                match zset_score(mut store, database, arguments[1], arguments[index])? {
+                    .Some(score) => replies.push(.BulkBytes(format_redis_f64(score))),
+                    .None => replies.push(.NullBulk),
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "ZCARD" => {
+            if argument_count != 2 { return wrong_arity("zcard") }
+            integer_outcome(zset_card(mut store, database, arguments[1])?)
+        },
+        "ZINCRBY" => {
+            if argument_count != 4 { return wrong_arity("zincrby") }
+            let delta = parse_redis_f64(arguments[2], true)?
+            let options = ZAddOptions { increment: true }
+            let (_, score_opt) = zset_add(
+                mut store,
+                database,
+                arguments[1],
+                [ScoredMember { member: arguments[3].clone(), score: delta }],
+                options,
+            )?
+            record_mutation(database, arguments)
+            match score_opt {
+                .Some(score) => CommandOutcome.keep_open(.BulkBytes(format_redis_f64(score))),
+                .None => CommandOutcome.keep_open(.NullBulk),
+            }
+        },
+        "ZCOUNT" => {
+            if argument_count != 4 { return wrong_arity("zcount") }
+            let minimum = parse_score_bound(arguments[2])?
+            let maximum = parse_score_bound(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let count: i64 = 0
+            for index in 0..entries.len() {
+                if score_in_bounds(entries[index].score, minimum, maximum) {
+                    count += 1
+                }
+            }
+            integer_outcome(count)
+        },
+        "ZRANK" | "ZREVRANK" => {
+            if argument_count < 3 || argument_count > 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let with_score = argument_count == 4 && upper_ascii(arguments[3]) == "WITHSCORE"
+            if argument_count == 4 && !with_score { fail Error.SyntaxError }
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let total = entries.len()
+            for index in 0..total {
+                if entries[index].member.view_of().eq(arguments[2]) {
+                    let rank: i64 = if name == "ZRANK" { index.to_i64() } else { (total - 1 - index).to_i64() }
+                    if with_score {
+                        return CommandOutcome.keep_open(
+                            .Array([.Integer(rank), .BulkBytes(format_redis_f64(entries[index].score))]),
+                        )
+                    }
+                    return integer_outcome(rank)
+                }
+            }
+            CommandOutcome.keep_open(.NullBulk)
+        },
+        "ZRANGE" | "ZREVRANGE" => {
+            if argument_count < 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let reverse = name == "ZREVRANGE"
+            let by_score = false
+            let with_scores = false
+            let limit_offset: i64 = 0
+            let limit_count: i64 = -1
+            let has_limit = false
+            let option_index: u64 = 4
+            while option_index < argument_count {
+                let option = upper_ascii(arguments[option_index])
+                if option == "WITHSCORES" { with_scores = true; option_index += 1 }
+                else if option == "REV" && name == "ZRANGE" { reverse = true; option_index += 1 }
+                else if option == "BYSCORE" && name == "ZRANGE" { by_score = true; option_index += 1 }
+                else if option == "LIMIT" && option_index + 2 < argument_count {
+                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
+                    limit_count = parse_redis_i64(arguments[option_index + 2])?
+                    has_limit = true
+                    option_index += 3
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            if reverse { entries.reverse() }
+            let selected: Vec<ScoredMember> = []
+            if by_score {
+                let minimum = parse_score_bound(if reverse { arguments[3] } else { arguments[2] })?
+                let maximum = parse_score_bound(if reverse { arguments[2] } else { arguments[3] })?
+                let matched: Vec<ScoredMember> = [
+                    ScoredMember { member: entry.member.clone(), score: entry.score }
+                    for entry in entries
+                    if score_in_bounds(entry.score, minimum, maximum)
+                ]
+                if has_limit {
+                    if limit_offset >= 0 && limit_offset.to_u64() < matched.len() {
+                        let start = limit_offset.to_u64()
+                        let end = if limit_count < 0 { matched.len() } else { std.num.min(matched.len(), start + limit_count.to_u64()) }
+                        for index in start..end {
+                            selected.push(ScoredMember { member: matched[index].member.clone(), score: matched[index].score })
+                        }
+                    }
+                } else {
+                    selected = move matched
+                }
+            } else {
+                let start = parse_redis_i64(arguments[2])?
+                let stop = parse_redis_i64(arguments[3])?
+                let range = normalize_inclusive_range(start, stop, entries.len())
+                if !range.is_empty {
+                    for index in range.start..=range.stop {
+                        selected.push(ScoredMember { member: entries[index].member.clone(), score: entries[index].score })
+                    }
+                }
+            }
+            CommandOutcome.keep_open(zset_replies(selected, with_scores))
+        },
+        "ZRANGEBYSCORE" | "ZREVRANGEBYSCORE" => {
+            if argument_count < 4 { return wrong_arity(lower_ascii(arguments[0])) }
+            let reverse = name == "ZREVRANGEBYSCORE"
+            let minimum = parse_score_bound(if reverse { arguments[3] } else { arguments[2] })?
+            let maximum = parse_score_bound(if reverse { arguments[2] } else { arguments[3] })?
+            let with_scores = false
+            let limit_offset: i64 = 0
+            let limit_count: i64 = -1
+            let has_limit = false
+            let option_index: u64 = 4
+            while option_index < argument_count {
+                let option = upper_ascii(arguments[option_index])
+                if option == "WITHSCORES" { with_scores = true; option_index += 1 }
+                else if option == "LIMIT" && option_index + 2 < argument_count {
+                    limit_offset = parse_redis_i64(arguments[option_index + 1])?
+                    limit_count = parse_redis_i64(arguments[option_index + 2])?
+                    has_limit = true
+                    option_index += 3
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            if reverse { entries.reverse() }
+            let matched: Vec<ScoredMember> = [
+                ScoredMember { member: entry.member.clone(), score: entry.score }
+                for entry in entries
+                if score_in_bounds(entry.score, minimum, maximum)
+            ]
+            let selected: Vec<ScoredMember> = []
+            if has_limit {
+                if limit_offset >= 0 && limit_offset.to_u64() < matched.len() {
+                    let start = limit_offset.to_u64()
+                    let end = if limit_count < 0 { matched.len() } else { std.num.min(matched.len(), start + limit_count.to_u64()) }
+                    for index in start..end {
+                        selected.push(ScoredMember { member: matched[index].member.clone(), score: matched[index].score })
+                    }
+                }
+            } else {
+                selected = move matched
+            }
+            CommandOutcome.keep_open(zset_replies(selected, with_scores))
+        },
+        "ZREMRANGEBYRANK" => {
+            if argument_count != 4 { return wrong_arity("zremrangebyrank") }
+            let start = parse_redis_i64(arguments[2])?
+            let stop = parse_redis_i64(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let range = normalize_inclusive_range(start, stop, entries.len())
+            if range.is_empty { return integer_outcome(0) }
+            let to_remove: Vec<Vec<u8>> = [entries[index].member.clone() for index in range.start..=range.stop]
+            let removed = zset_rem(mut store, database, arguments[1], to_remove)?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "ZREMRANGEBYSCORE" => {
+            if argument_count != 4 { return wrong_arity("zremrangebyscore") }
+            let minimum = parse_score_bound(arguments[2])?
+            let maximum = parse_score_bound(arguments[3])?
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            let to_remove: Vec<Vec<u8>> = [
+                entry.member.clone()
+                for entry in entries
+                if score_in_bounds(entry.score, minimum, maximum)
+            ]
+            if to_remove.len() == 0 { return integer_outcome(0) }
+            let removed = zset_rem(mut store, database, arguments[1], to_remove)?
+            if removed > 0 { record_mutation(database, arguments) }
+            integer_outcome(removed)
+        },
+        "ZPOPMIN" | "ZPOPMAX" => {
+            if argument_count < 2 || argument_count > 3 { return wrong_arity(lower_ascii(arguments[0])) }
+            let count: u64 = if argument_count == 3 {
+                let raw = parse_redis_i64(arguments[2])?
+                if raw < 0 { fail Error.OutOfRange }
+                raw.to_u64()
+            } else {
+                1
+            }
+            let entries = zset_sorted_entries(mut store, database, arguments[1])?
+            if name == "ZPOPMAX" { entries.reverse() }
+            let take_count = std.num.min(count, entries.len())
+            let popped: Vec<ScoredMember> = [
+                ScoredMember { member: entries[index].member.clone(), score: entries[index].score }
+                for index in 0..take_count
+            ]
+            let to_remove: Vec<Vec<u8>> = [entries[index].member.clone() for index in 0..take_count]
+            if to_remove.len() > 0 {
+                let _ = zset_rem(mut store, database, arguments[1], to_remove)?
+                record_mutation(database, arguments)
+            }
+            CommandOutcome.keep_open(zset_replies(popped, true))
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
