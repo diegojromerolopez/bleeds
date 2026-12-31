@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM debian:bookworm-slim AS builder
+FROM ubuntu:24.04 AS builder
 
 ARG BLOOD_VERSION=0.0.26
 
@@ -17,16 +17,16 @@ ENV PATH="/root/.blood/bin:${PATH}"
 WORKDIR /build
 COPY package.blood blood-lint.json *.blood ./
 
-RUN blood check && blood build bleeds.main -o /build/bleeds
+RUN mkdir -p /build/bin && blood check && blood build bleeds.main -o /build/bin/bleeds
 
-FROM debian:bookworm-slim AS runtime
+FROM ubuntu:24.04 AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     redis-tools \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data
 
-COPY --from=builder /build/bleeds /usr/local/bin/bleeds
+COPY --from=builder /build/bin/bleeds /usr/local/bin/bleeds
 
 ENV HOST=0.0.0.0
 ENV PORT=6379
