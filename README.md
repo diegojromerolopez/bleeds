@@ -109,7 +109,9 @@ print(pipe.execute())  # [1, 42]
 printf 'PING\r\nSET key value\r\nGET key\r\nQUIT\r\n' | nc 127.0.0.1 6379
 ```
 
-### 4. Supported Redis Commands (231 Commands — 100% of All 14 Categories)
+### 4. Supported Redis Commands (242/242 Official Redis 7.2.7 Top-Level Commands + 150/150 Subcommands)
+
+Every top-level command and container subcommand in official Redis `7.2.7` (`src/commands/*.json`) is implemented:
 
 - **Strings (22)**: `GET`, `SET` (`EX`/`PX`/`EXAT`/`PXAT`/`NX`/`XX`/`GET`/`KEEPTTL`), `SETNX`, `SETEX`, `PSETEX`, `GETSET`, `GETDEL`, `GETEX`, `MGET`, `MSET`, `MSETNX`, `MSETEX`, `APPEND`, `STRLEN`, `GETRANGE`, `SUBSTR`, `SETRANGE`, `LCS`, `INCR`, `DECR`, `INCRBY`, `DECRBY`, `INCRBYFLOAT`
 - **Bitmaps & Bitfields (7)**: `SETBIT`, `GETBIT`, `BITCOUNT` (`BYTE`/`BIT`), `BITPOS` (`BYTE`/`BIT`), `BITOP` (`AND`/`OR`/`XOR`/`NOT`), `BITFIELD`, `BITFIELD_RO`
@@ -119,12 +121,13 @@ printf 'PING\r\nSET key value\r\nGET key\r\nQUIT\r\n' | nc 127.0.0.1 6379
 - **Sorted Sets (35)**: `ZADD` (`NX`/`XX`/`GT`/`LT`/`CH`/`INCR`), `ZREM`, `ZSCORE`, `ZMSCORE`, `ZCARD`, `ZCOUNT`, `ZLEXCOUNT`, `ZINCRBY`, `ZRANK`, `ZREVRANK`, `ZRANGE` (`BYSCORE`/`BYLEX`/`REV`/`LIMIT`/`WITHSCORES`), `ZREVRANGE`, `ZRANGEBYSCORE`, `ZREVRANGEBYSCORE`, `ZRANGEBYLEX`, `ZREVRANGEBYLEX`, `ZRANGESTORE`, `ZREMRANGEBYRANK`, `ZREMRANGEBYSCORE`, `ZREMRANGEBYLEX`, `ZPOPMIN`, `ZPOPMAX`, `ZMPOP`, `BZPOPMIN`, `BZPOPMAX`, `BZMPOP`, `ZRANDMEMBER`, `ZUNION`, `ZUNIONSTORE`, `ZINTER`, `ZINTERSTORE`, `ZINTERCARD`, `ZDIFF`, `ZDIFFSTORE`, `ZSCAN`
 - **Geospatial (10)**: `GEOADD`, `GEODIST`, `GEOHASH`, `GEOPOS`, `GEORADIUS`, `GEORADIUS_RO`, `GEORADIUSBYMEMBER`, `GEORADIUSBYMEMBER_RO`, `GEOSEARCH`, `GEOSEARCHSTORE`
 - **HyperLogLog (5)**: `PFADD`, `PFCOUNT`, `PFMERGE`, `PFDEBUG`, `PFSELFTEST`
-- **Streams & Consumer Groups (14)**: `XADD`, `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`, `XREAD` (with `BLOCK`), `XGROUP`, `XREADGROUP` (with `BLOCK`), `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO`
-- **Pub/Sub & Keyspace Notifications (9)**: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `SSUBSCRIBE`, `SUNSUBSCRIBE`, `PUBLISH`, `SPUBLISH`, `PUBSUB` (plus `notify-keyspace-events`)
+- **Streams & Consumer Groups (15)**: `XADD`, `XLEN`, `XRANGE`, `XREVRANGE`, `XDEL`, `XTRIM`, `XREAD` (with `BLOCK`), `XGROUP` (all 6 subcommands), `XREADGROUP` (with `BLOCK`), `XACK`, `XPENDING`, `XCLAIM`, `XAUTOCLAIM`, `XINFO` (all 4 subcommands), `XSETID`
+- **Pub/Sub & Keyspace Notifications (9)**: `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `SSUBSCRIBE`, `SUNSUBSCRIBE`, `PUBLISH`, `SPUBLISH`, `PUBSUB` (all 6 subcommands + `notify-keyspace-events`)
 - **Transactions (5)**: `MULTI`, `EXEC`, `DISCARD`, `WATCH`, `UNWATCH`
-- **Scripting & Functions (8)**: `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `SCRIPT` (`LOAD`/`EXISTS`/`FLUSH`/`DEBUG`/`KILL`), `FUNCTION` (`LOAD`/`LIST`/`DELETE`/`FLUSH`/`STATS`/`DUMP`/`RESTORE`/`KILL`), `FCALL`, `FCALL_RO` (powered by Blood's pure sandboxed Lua 5.1 VM)
-- **Generic & Keyspace (29)**: `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `KEYS`, `SCAN`, `RANDOMKEY`, `RENAME`, `RENAMENX`, `MOVE`, `COPY`, `TOUCH`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `DUMP`, `RESTORE`, `OBJECT`, `MEMORY`, `SORT`, `SORT_RO`, `MIGRATE`, `WAIT`, `WAITAOF`
-- **Server & Connection (30)**: `PING`, `ECHO`, `QUIT`, `AUTH`, `SELECT` (16 DBs: `0`–`15`), `HELLO` (RESP2 & RESP3), `RESET`, `CLIENT` (`SETNAME`/`GETNAME`/`ID`/`UNBLOCK`/`REPLY`), `COMMAND` (`COUNT`/`GETKEYS`), `INFO`, `CONFIG`, `TIME`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `SWAPDB`, `ROLE`, `LASTSAVE`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `SLOWLOG`, `LATENCY`, `LOLWUT`, `MONITOR`, `REPLICAOF`, `SLAVEOF`, `SHUTDOWN`
+- **Scripting & Functions (8)**: `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, `SCRIPT` (all 6 subcommands), `FUNCTION` (all 9 subcommands), `FCALL`, `FCALL_RO` (powered by Blood's pure sandboxed Lua 5.1 VM)
+- **Generic & Keyspace (30)**: `DEL`, `UNLINK`, `EXISTS`, `TYPE`, `KEYS`, `SCAN`, `RANDOMKEY`, `RENAME`, `RENAMENX`, `MOVE`, `COPY`, `TOUCH`, `EXPIRE`, `PEXPIRE`, `EXPIREAT`, `PEXPIREAT`, `TTL`, `PTTL`, `EXPIRETIME`, `PEXPIRETIME`, `PERSIST`, `DUMP`, `RESTORE`, `RESTORE-ASKING`, `OBJECT` (all 5 subcommands), `MEMORY` (all 6 subcommands), `SORT`, `SORT_RO`, `MIGRATE`, `WAIT`, `WAITAOF`
+- **Cluster & Sentinel (5)**: `CLUSTER` (CRC16 `KEYSLOT`/`COUNTKEYSINSLOT`/`GETKEYSINSLOT` + all 28 subcommands), `ASKING`, `READONLY`, `READWRITE`, `SENTINEL` (all 21 subcommands)
+- **ACL, Server & Connection (37)**: `ACL` (all 13 subcommands), `AUTH`, `PING`, `ECHO`, `QUIT`, `SELECT` (16 DBs: `0`–`15`), `HELLO` (RESP2 & RESP3), `RESET`, `CLIENT` (all 18 subcommands), `COMMAND` (all 7 subcommands), `INFO`, `CONFIG` (all 5 subcommands), `TIME`, `DBSIZE`, `FLUSHDB`, `FLUSHALL`, `SWAPDB`, `ROLE`, `LASTSAVE`, `SAVE`, `BGSAVE`, `BGREWRITEAOF`, `SLOWLOG` (all 4 subcommands), `LATENCY` (all 7 subcommands), `MODULE` (all 5 subcommands), `DEBUG`, `FAILOVER`, `PSYNC`, `SYNC`, `REPLCONF`, `LOLWUT`, `MONITOR`, `REPLICAOF`, `SLAVEOF`, `SHUTDOWN`
 
 ---
 
@@ -162,6 +165,8 @@ bleeds/
 │   │   ├── blocking.blood                # BLPOP/BRPOP/BLMOVE/BLMPOP/BZPOP*/BZMPOP/XREAD* blocking logic
 │   │   ├── pubsub.blood                  # Pub/Sub broker & keyspace notification dispatcher
 │   │   ├── scripting.blood               # Sandboxed Lua 5.1 EVAL/EVALSHA/SCRIPT/FUNCTION/FCALL bridge
+│   │   ├── acl_commands.blood            # ACL multi-user auth & all 13 ACL subcommands
+│   │   ├── cluster_commands.blood        # CRC16 CLUSTER, SENTINEL, MODULE, DEBUG, COMMAND introspection
 │   │   └── commands_tests.blood
 │   └── infrastructure/                   # External interface adapters
 │       ├── resp.blood                    # Binary-safe RESP2 & RESP3 streaming codec

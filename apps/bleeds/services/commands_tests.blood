@@ -143,5 +143,17 @@ test "streams, consumer groups, pubsub, and Lua scripting execute accurately" {
             .BulkBytes(bytes) => assert bytes.view_of().eq(b"works"),
             _ => assert false,
         }
+
+        // ACL, CLUSTER KEYSLOT, XSETID, COMMAND COUNT/LIST, DEBUG DIGEST
+        assert run_command(mut store, mut session, [b"ACL", b"WHOAMI"]).reply is .BulkString("default")
+        assert run_command(mut store, mut session, [b"ACL", b"SETUSER", b"alice", b"on", b">secret"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"AUTH", b"alice", b"secret"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"ACL", b"WHOAMI"]).reply is .BulkString("alice")
+        assert run_command(mut store, mut session, [b"CLUSTER", b"KEYSLOT", b"foo"]).reply is .Integer(12182)
+        assert run_command(mut store, mut session, [b"CLUSTER", b"KEYSLOT", b"{foo}bar"]).reply is .Integer(12182)
+        assert run_command(mut store, mut session, [b"XSETID", b"s", b"10-0"]).reply is .SimpleString("OK")
+        assert run_command(mut store, mut session, [b"COMMAND", b"COUNT"]).reply is .Integer(242)
+        assert run_command(mut store, mut session, [b"MODULE", b"LIST"]).reply is .Array(_)
+        assert run_command(mut store, mut session, [b"DEBUG", b"DIGEST"]).reply is .SimpleString(_)
     }
 }

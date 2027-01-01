@@ -67,6 +67,7 @@ pub struct Store {
     pub command_calls: Map<str, u64>
     pub scripts: Map<str, Vec<u8>>
     pub libraries: Map<str, FunctionLibrary>
+    pub acl_users: Map<str, AclUser>
     pub connected_clients: u64
     pub expired_keys: u64
     pub expired_keys_active: u64
@@ -106,6 +107,8 @@ pub fn Store.new() -> Store {
     config.insert("hll-sparse-max-bytes", "3000")
     config.insert("stream-node-max-entries", "100")
     config.insert("notify-keyspace-events", "")
+    let acl_users: Map<str, AclUser> = Map.new()
+    acl_users.insert("default", AclUser.default_user())
     Store {
         databases: move databases,
         config: move config,
@@ -116,6 +119,7 @@ pub fn Store.new() -> Store {
         command_calls: Map.new(),
         scripts: Map.new(),
         libraries: Map.new(),
+        acl_users: move acl_users,
         connected_clients: 0,
         expired_keys: 0,
         expired_keys_active: 0,

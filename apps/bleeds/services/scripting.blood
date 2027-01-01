@@ -457,6 +457,13 @@ pub fn handle_scripting(
                     ok_outcome()
                 },
                 "KILL" => error_outcome("NOTBUSY No scripts in execution right now."),
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("SCRIPT DEBUG YES|SYNC|NO"),
+                    .BulkString("SCRIPT EXISTS <sha1> [<sha1> ...]"),
+                    .BulkString("SCRIPT FLUSH [ASYNC|SYNC]"),
+                    .BulkString("SCRIPT KILL"),
+                    .BulkString("SCRIPT LOAD <script>"),
+                ])),
                 other => error_outcome("ERR unknown subcommand '$other'"),
             }
         },
@@ -679,6 +686,16 @@ priv fn handle_function_cmd(
             ok_outcome()
         },
         "KILL" => error_outcome("NOTBUSY No scripts in execution right now."),
+        "HELP" => CommandOutcome.keep_open(.Array([
+            .BulkString("FUNCTION DELETE <library-name>"),
+            .BulkString("FUNCTION DUMP"),
+            .BulkString("FUNCTION FLUSH [ASYNC|SYNC]"),
+            .BulkString("FUNCTION KILL"),
+            .BulkString("FUNCTION LIST [LIBRARYNAME <pattern>] [WITHCODE]"),
+            .BulkString("FUNCTION LOAD [REPLACE] <function-code>"),
+            .BulkString("FUNCTION RESTORE <serialized-value> [FLUSH|APPEND|REPLACE]"),
+            .BulkString("FUNCTION STATS"),
+        ])),
         other => error_outcome("ERR unknown subcommand '$other'"),
     }
 }

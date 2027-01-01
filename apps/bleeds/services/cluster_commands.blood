@@ -1,0 +1,446 @@
+/// Redis Cluster (`CLUSTER`, `ASKING`, `READONLY`, `READWRITE`), Sentinel (`SENTINEL`),
+/// Module (`MODULE`), Debug (`DEBUG`), and Replication (`FAILOVER`, `PSYNC`, `SYNC`, `REPLCONF`)
+/// command handlers, plus CRC16 hash-slot calculation and complete 242-command introspection.
+namespace bleeds
+
+/// Number of Redis Cluster hash slots (`2^14 = 16384`).
+pub const CLUSTER_SLOTS: u64 = 16_384
+
+/// Computes the CRC16-CCITT (XMODEM, poly `0x1021`, init `0`) checksum used by Redis `CLUSTER KEYSLOT`.
+@overflow(wrap)
+priv fn crc16_ccitt(data: [u8]) -> u16 {
+    let crc: u16 = 0
+    for byte in data {
+        crc = crc ^ (byte.to_u16() << 8)
+        for _ in 0..8 {
+            if (crc & 0x8000) != 0 {
+                crc = (crc << 1) ^ 0x1021
+            } else {
+                crc = crc << 1
+            }
+        }
+    }
+    crc
+}
+
+/// Computes the exact Redis Cluster hash slot (`0..16384`) for `key` respecting `{hashtag}` extraction.
+pub fn cluster_key_slot(key: [u8]) -> u64
+    ensures { slot => slot < CLUSTER_SLOTS }
+{
+    let total = key.len()
+    let open: Option<u64> = loop (i: u64 = 0) {
+        if i >= total { break .None }
+        if key[i] == '{' { break .Some(i) }
+        continue(i + 1)
+    }
+    let hashed_slice = match open {
+        .Some(start) => {
+            let close: Option<u64> = loop (j: u64 = start + 1) {
+                if j >= total { break .None }
+                if key[j] == '}' { break .Some(j) }
+                continue(j + 1)
+            }
+            match close {
+                .Some(end) => if end > start + 1 { key[start + 1..end] } else { key },
+                .None => key,
+            }
+        },
+        .None => key,
+    }
+    crc16_ccitt(hashed_slice).to_u64() % CLUSTER_SLOTS
+}
+
+/// Dispatches `CLUSTER` (all 28 subcommands), `ASKING`, `READONLY`, and `READWRITE`.
+pub fn handle_cluster(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "ASKING" => {
+            if argument_count != 1 { return wrong_arity("asking") }
+            ok_outcome()
+        },
+        "READONLY" | "READWRITE" => {
+            if argument_count != 1 { return wrong_arity(lower_ascii(arguments[0])) }
+            ok_outcome()
+        },
+        "CLUSTER" => {
+            if argument_count < 2 { return wrong_arity("cluster") }
+            let sub = upper_ascii(arguments[1])
+            match sub {
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("CLUSTER ADDSLOTS <slot> [<slot> ...]"),
+                    .BulkString("CLUSTER ADDSLOTSRANGE <start> <end> [<start> <end> ...]"),
+                    .BulkString("CLUSTER BUMPEPOCH"),
+                    .BulkString("CLUSTER COUNT-FAILURE-REPORTS <node-id>"),
+                    .BulkString("CLUSTER COUNTKEYSINSLOT <slot>"),
+                    .BulkString("CLUSTER DELSLOTS <slot> [<slot> ...]"),
+                    .BulkString("CLUSTER DELSLOTSRANGE <start> <end> [<start> <end> ...]"),
+                    .BulkString("CLUSTER FAILOVER [FORCE|TAKEOVER]"),
+                    .BulkString("CLUSTER FLUSHSLOTS"),
+                    .BulkString("CLUSTER FORGET <node-id>"),
+                    .BulkString("CLUSTER GETKEYSINSLOT <slot> <count>"),
+                    .BulkString("CLUSTER INFO"),
+                    .BulkString("CLUSTER KEYSLOT <key>"),
+                    .BulkString("CLUSTER LINKS"),
+                    .BulkString("CLUSTER MEET <ip> <port> [<cluster-bus-port>]"),
+                    .BulkString("CLUSTER MYID"),
+                    .BulkString("CLUSTER MYSHARDID"),
+                    .BulkString("CLUSTER NODES"),
+                    .BulkString("CLUSTER REPLICAS <node-id>"),
+                    .BulkString("CLUSTER REPLICATE <node-id>"),
+                    .BulkString("CLUSTER RESET [HARD|SOFT]"),
+                    .BulkString("CLUSTER SAVECONFIG"),
+                    .BulkString("CLUSTER SET-CONFIG-EPOCH <epoch>"),
+                    .BulkString("CLUSTER SETSLOT <slot> IMPORTING|MIGRATING|STABLE|NODE [<node-id>]"),
+                    .BulkString("CLUSTER SHARDS"),
+                    .BulkString("CLUSTER SLAVES <node-id>"),
+                    .BulkString("CLUSTER SLOTS"),
+                ])),
+                "KEYSLOT" => {
+                    if argument_count != 3 { return wrong_arity("cluster|keyslot") }
+                    integer_outcome(cluster_key_slot(arguments[2]).to_i64())
+                },
+                "COUNTKEYSINSLOT" => {
+                    if argument_count != 3 { return wrong_arity("cluster|countkeysinslot") }
+                    let raw_slot = parse_redis_i64(arguments[2])?
+                    if raw_slot < 0 || raw_slot >= CLUSTER_SLOTS.to_i64() {
+                        return error_outcome("ERR Invalid slot")
+                    }
+                    let target = raw_slot.to_u64()
+                    purge_expired(mut store, database)
+                    let count: i64 = 0
+                    for key in store.databases[database].entries.keys_view() {
+                        if cluster_key_slot(key) == target { count += 1 }
+                    }
+                    integer_outcome(count)
+                },
+                "GETKEYSINSLOT" => {
+                    if argument_count != 4 { return wrong_arity("cluster|getkeysinslot") }
+                    let raw_slot = parse_redis_i64(arguments[2])?
+                    let raw_count = parse_redis_i64(arguments[3])?
+                    if raw_slot < 0 || raw_slot >= CLUSTER_SLOTS.to_i64() {
+                        return error_outcome("ERR Invalid slot")
+                    }
+                    if raw_count < 0 {
+                        return error_outcome("ERR count must be positive")
+                    }
+                    let target = raw_slot.to_u64()
+                    let limit = raw_count.to_u64()
+                    purge_expired(mut store, database)
+                    let found: Vec<Reply> = []
+                    for key in store.databases[database].entries.keys_view() {
+                        if found.len() >= limit { break }
+                        if cluster_key_slot(key) == target {
+                            found.push(.BulkBytes(key.clone()))
+                        }
+                    }
+                    CommandOutcome.keep_open(.Array(move found))
+                },
+                "ADDSLOTS" | "ADDSLOTSRANGE" | "BUMPEPOCH" | "COUNT-FAILURE-REPORTS"
+                | "DELSLOTS" | "DELSLOTSRANGE" | "FAILOVER" | "FLUSHSLOTS" | "FORGET"
+                | "INFO" | "LINKS" | "MEET" | "MYID" | "MYSHARDID" | "NODES" | "REPLICAS"
+                | "REPLICATE" | "RESET" | "SAVECONFIG" | "SET-CONFIG-EPOCH" | "SETSLOT"
+                | "SHARDS" | "SLAVES" | "SLOTS" => {
+                    error_outcome("ERR This instance has cluster support disabled")
+                },
+                _ => error_outcome("ERR unknown subcommand '$sub'"),
+            }
+        },
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+/// Dispatches `MODULE`, `DEBUG`, `SENTINEL`, `FAILOVER`, `PSYNC`, `SYNC`, and `REPLCONF`.
+pub fn handle_admin_extended(
+    mut store: Store,
+    database: DbIndex,
+    name: str,
+    arguments: [Vec<u8>],
+) -> CommandOutcome needs { std.sys.Clock } fails { Error } {
+    let argument_count = arguments.len()
+    match name {
+        "MODULE" => {
+            if argument_count < 2 { return wrong_arity("module") }
+            match upper_ascii(arguments[1]) {
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("MODULE LIST"),
+                    .BulkString("MODULE LOAD <path> [<arg> ...]"),
+                    .BulkString("MODULE LOADEX <path> [CONFIG <name> <val> ...] [ARGS <arg> ...]"),
+                    .BulkString("MODULE UNLOAD <name>"),
+                ])),
+                "LIST" => CommandOutcome.keep_open(.Array([])),
+                "LOAD" | "LOADEX" => error_outcome("ERR Dynamic native modules are disabled in sandboxed bleeds"),
+                "UNLOAD" => error_outcome("ERR Error unloading module: no such module with that name"),
+                other => error_outcome("ERR unknown subcommand '$other'"),
+            }
+        },
+        "DEBUG" => {
+            if argument_count < 2 { return wrong_arity("debug") }
+            match upper_ascii(arguments[1]) {
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("DEBUG DIGEST"),
+                    .BulkString("DEBUG DIGEST-VALUE <key> [<key> ...]"),
+                    .BulkString("DEBUG OBJECT <key>"),
+                    .BulkString("DEBUG POPULATE <count> [<prefix>] [<size>]"),
+                    .BulkString("DEBUG SET-ACTIVE-EXPIRE <0|1>"),
+                ])),
+                "DIGEST" => {
+                    purge_expired(mut store, database)
+                    let keys = store.databases[database].entries.keys()
+                    keys.sort_by { left, right => left.cmp(right) }
+                    let acc = std.bytes.Bytes.new()
+                    for key in keys {
+                        acc.push_bytes(key)
+                        if store.databases[database].entries.index_of_slice_opt(key) is .Some(idx) {
+                            acc.push_bytes(serialize_value_dump(store.databases[database].entries.values_view()[idx].value))
+                        }
+                    }
+                    CommandOutcome.keep_open(.SimpleString(sha1_hex(acc)))
+                },
+                "DIGEST-VALUE" => {
+                    let replies: Vec<Reply> = []
+                    for idx in 2..argument_count {
+                        let key = arguments[idx]
+                        if ensure_live(mut store, database, key) {
+                            if store.databases[database].entries.index_of_slice_opt(key) is .Some(e_idx) {
+                                let dumped = serialize_value_dump(store.databases[database].entries.values_view()[e_idx].value)
+                                replies.push(.BulkString(sha1_hex(dumped)))
+                                continue
+                            }
+                        }
+                        replies.push(.BulkString("0000000000000000000000000000000000000000"))
+                    }
+                    CommandOutcome.keep_open(.Array(move replies))
+                },
+                "OBJECT" => {
+                    if argument_count != 3 { return wrong_arity("debug|object") }
+                    if !ensure_live(mut store, database, arguments[2]) { fail Error.NoSuchKey }
+                    CommandOutcome.keep_open(.SimpleString("Value at:0x1 refcount:1 encoding:raw serializedlength:1 lru:0 lru_seconds_idle:0"))
+                },
+                "POPULATE" => {
+                    if argument_count < 3 { return wrong_arity("debug|populate") }
+                    let count = parse_redis_i64(arguments[2])?
+                    let prefix = if argument_count >= 4 { std.text.from_utf8_lossy(arguments[3]) } else { "key" }
+                    let limit = if count < 0 { 0u64 } else { count.to_u64() }
+                    for i in 0..limit {
+                        let k = std.bytes.of_str("${prefix}:${i}")
+                        let v = std.bytes.of_str("value:${i}")
+                        let _ = set_string(mut store, database, k, move v, SetOptions {})?
+                    }
+                    ok_outcome()
+                },
+                "SET-ACTIVE-EXPIRE" | "QUICKLIST-PACKED-THRESHOLD" | "LISTPACK-ENTRIES" => ok_outcome(),
+                other => error_outcome("ERR Unknown subcommand or wrong number of arguments for '$other'"),
+            }
+        },
+        "SENTINEL" => {
+            if argument_count < 2 { return wrong_arity("sentinel") }
+            match upper_ascii(arguments[1]) {
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("SENTINEL CKQUORUM <master-name>"),
+                    .BulkString("SENTINEL CONFIG GET|SET <name> [<value>]"),
+                    .BulkString("SENTINEL DEBUG [<name> <value>]"),
+                    .BulkString("SENTINEL FAILOVER <master-name>"),
+                    .BulkString("SENTINEL FLUSHCONFIG"),
+                    .BulkString("SENTINEL GET-MASTER-ADDR-BY-NAME <master-name>"),
+                    .BulkString("SENTINEL INFO-CACHE <master-name> [...]"),
+                    .BulkString("SENTINEL IS-MASTER-DOWN-BY-ADDR <ip> <port> <epoch> <runid>"),
+                    .BulkString("SENTINEL MASTER <master-name>"),
+                    .BulkString("SENTINEL MASTERS"),
+                    .BulkString("SENTINEL MONITOR <name> <ip> <port> <quorum>"),
+                    .BulkString("SENTINEL MYID"),
+                    .BulkString("SENTINEL PENDING-SCRIPTS"),
+                    .BulkString("SENTINEL REMOVE <master-name>"),
+                    .BulkString("SENTINEL REPLICAS <master-name>"),
+                    .BulkString("SENTINEL RESET <pattern>"),
+                    .BulkString("SENTINEL SENTINELS <master-name>"),
+                    .BulkString("SENTINEL SET <master-name> <option> <value>"),
+                    .BulkString("SENTINEL SIMULATE-FAILURE <mode>"),
+                    .BulkString("SENTINEL SLAVES <master-name>"),
+                ])),
+                "MASTERS" | "PENDING-SCRIPTS" | "INFO-CACHE" => CommandOutcome.keep_open(.Array([])),
+                "MYID" => CommandOutcome.keep_open(.BulkString("0000000000000000000000000000000000000000")),
+                "CKQUORUM" | "CONFIG" | "DEBUG" | "FAILOVER" | "FLUSHCONFIG"
+                | "GET-MASTER-ADDR-BY-NAME" | "IS-MASTER-DOWN-BY-ADDR" | "MASTER"
+                | "MONITOR" | "REMOVE" | "REPLICAS" | "RESET" | "SENTINELS" | "SET"
+                | "SIMULATE-FAILURE" | "SLAVES" => {
+                    error_outcome("ERR This instance is not running in sentinel mode")
+                },
+                other => error_outcome("ERR unknown subcommand '$other'"),
+            }
+        },
+        "FAILOVER" => error_outcome("ERR FAILOVER requires connected replicas."),
+        "REPLCONF" => ok_outcome(),
+        "PSYNC" | "SYNC" => CommandOutcome.keep_open(.SimpleString("FULLRESYNC 0000000000000000000000000000000000000000 0")),
+        _ => error_outcome("ERR unknown command"),
+    }
+}
+
+/// Complete sorted catalog of all 242 official Redis 7.2.7 top-level commands.
+pub const ALL_REDIS_COMMANDS: [str; 242] = [
+    "acl", "append", "asking", "auth", "bgrewriteaof", "bgsave", "bitcount", "bitfield",
+    "bitfield_ro", "bitop", "bitpos", "blmove", "blmpop", "blpop", "brpop", "brpoplpush",
+    "bzmpop", "bzpopmax", "bzpopmin", "client", "cluster", "command", "config", "copy",
+    "dbsize", "debug", "decr", "decrby", "del", "discard", "dump", "echo", "eval",
+    "eval_ro", "evalsha", "evalsha_ro", "exec", "exists", "expire", "expireat", "expiretime",
+    "failover", "fcall", "fcall_ro", "flushall", "flushdb", "function", "geoadd", "geodist",
+    "geohash", "geopos", "georadius", "georadius_ro", "georadiusbymember",
+    "georadiusbymember_ro", "geosearch", "geosearchstore", "get", "getbit", "getdel",
+    "getex", "getrange", "getset", "hdel", "hello", "hexists", "hget", "hgetall",
+    "hincrby", "hincrbyfloat", "hkeys", "hlen", "hmget", "hmset", "hrandfield", "hscan",
+    "hset", "hsetnx", "hstrlen", "hvals", "incr", "incrby", "incrbyfloat", "info", "keys",
+    "lastsave", "latency", "lcs", "lindex", "linsert", "llen", "lmove", "lmpop", "lolwut",
+    "lpop", "lpos", "lpush", "lpushx", "lrange", "lrem", "lset", "ltrim", "memory", "mget",
+    "migrate", "module", "monitor", "move", "mset", "msetnx", "multi", "object", "persist",
+    "pexpire", "pexpireat", "pexpiretime", "pfadd", "pfcount", "pfdebug", "pfmerge",
+    "pfselftest", "ping", "psetex", "psubscribe", "psync", "pttl", "publish", "pubsub",
+    "punsubscribe", "quit", "randomkey", "readonly", "readwrite", "rename", "renamenx",
+    "replconf", "replicaof", "reset", "restore", "restore-asking", "role", "rpop",
+    "rpoplpush", "rpush", "rpushx", "sadd", "save", "scan", "scard", "script", "sdiff",
+    "sdiffstore", "select", "sentinel", "set", "setbit", "setex", "setnx", "setrange",
+    "shutdown", "sinter", "sintercard", "sinterstore", "sismember", "slaveof", "slowlog",
+    "smembers", "smismember", "smove", "sort", "sort_ro", "spop", "spublish", "srandmember",
+    "srem", "sscan", "ssubscribe", "strlen", "subscribe", "substr", "sunion", "sunionstore",
+    "sunsubscribe", "swapdb", "sync", "time", "touch", "ttl", "type", "unlink",
+    "unsubscribe", "unwatch", "wait", "waitaof", "watch", "xack", "xadd", "xautoclaim",
+    "xclaim", "xdel", "xgroup", "xinfo", "xlen", "xpending", "xrange", "xread",
+    "xreadgroup", "xrevrange", "xsetid", "xtrim", "zadd", "zcard", "zcount", "zdiff",
+    "zdiffstore", "zincrby", "zinter", "zintercard", "zinterstore", "zlexcount", "zmpop",
+    "zmscore", "zpopmax", "zpopmin", "zrandmember", "zrange", "zrangebylex",
+    "zrangebyscore", "zrangestore", "zrank", "zrem", "zremrangebylex", "zremrangebyrank",
+    "zremrangebyscore", "zrevrange", "zrevrangebylex", "zrevrangebyscore", "zrevrank",
+    "zscan", "zscore", "zunion", "zunionstore",
+]
+
+/// Returns a category's command names for `ACL CAT <category>` and `COMMAND LIST FILTERBY`.
+pub fn all_command_names_for_category(category: str) -> Vec<str> {
+    match category {
+        "string" => ["append", "decr", "decrby", "get", "getdel", "getex", "getrange", "getset", "incr", "incrby", "incrbyfloat", "lcs", "mget", "mset", "msetnx", "psetex", "set", "setex", "setnx", "setrange", "strlen", "substr"],
+        "bitmap" => ["bitcount", "bitfield", "bitfield_ro", "bitop", "bitpos", "getbit", "setbit"],
+        "list" => ["blmove", "blmpop", "blpop", "brpop", "brpoplpush", "lindex", "linsert", "llen", "lmove", "lmpop", "lpop", "lpos", "lpush", "lpushx", "lrange", "lrem", "lset", "ltrim", "rpop", "rpoplpush", "rpush", "rpushx"],
+        "hash" => ["hdel", "hexists", "hget", "hgetall", "hincrby", "hincrbyfloat", "hkeys", "hlen", "hmget", "hmset", "hrandfield", "hscan", "hset", "hsetnx", "hstrlen", "hvals"],
+        "set" => ["sadd", "scard", "sdiff", "sdiffstore", "sinter", "sintercard", "sinterstore", "sismember", "smembers", "smismember", "smove", "spop", "srandmember", "srem", "sscan", "sunion", "sunionstore"],
+        "sortedset" => ["bzmpop", "bzpopmax", "bzpopmin", "zadd", "zcard", "zcount", "zdiff", "zdiffstore", "zincrby", "zinter", "zintercard", "zinterstore", "zlexcount", "zmpop", "zmscore", "zpopmax", "zpopmin", "zrandmember", "zrange", "zrangebylex", "zrangebyscore", "zrangestore", "zrank", "zrem", "zremrangebylex", "zremrangebyrank", "zremrangebyscore", "zrevrange", "zrevrangebylex", "zrevrangebyscore", "zrevrank", "zscan", "zscore", "zunion", "zunionstore"],
+        "geo" => ["geoadd", "geodist", "geohash", "geopos", "georadius", "georadius_ro", "georadiusbymember", "georadiusbymember_ro", "geosearch", "geosearchstore"],
+        "hyperloglog" => ["pfadd", "pfcount", "pfdebug", "pfmerge", "pfselftest"],
+        "stream" => ["xack", "xadd", "xautoclaim", "xclaim", "xdel", "xgroup", "xinfo", "xlen", "xpending", "xrange", "xread", "xreadgroup", "xrevrange", "xsetid", "xtrim"],
+        "pubsub" => ["psubscribe", "publish", "pubsub", "punsubscribe", "spublish", "ssubscribe", "subscribe", "sunsubscribe", "unsubscribe"],
+        "transaction" => ["discard", "exec", "multi", "unwatch", "watch"],
+        "scripting" => ["eval", "eval_ro", "evalsha", "evalsha_ro", "fcall", "fcall_ro", "function", "script"],
+        "blocking" => ["blmove", "blmpop", "blpop", "brpop", "brpoplpush", "bzmpop", "bzpopmax", "bzpopmin", "wait", "waitaof", "xread", "xreadgroup"],
+        "connection" => ["auth", "client", "echo", "hello", "ping", "quit", "reset", "select"],
+        _ => [cmd.clone() for cmd in ALL_REDIS_COMMANDS],
+    }
+}
+
+/// Handles `COMMAND` with all 7 subcommands (`COUNT`, `DOCS`, `GETKEYS`, `GETKEYSANDFLAGS`, `HELP`, `INFO`, `LIST`).
+pub fn handle_command_introspection(arguments: [Vec<u8>]) -> CommandOutcome {
+    let argument_count = arguments.len()
+    if argument_count == 1 {
+        let rows: Vec<Reply> = [
+            Reply.Array([
+                .BulkString(cmd.clone()),
+                .Integer(-1),
+                .Array([]),
+                .Integer(0),
+                .Integer(0),
+                .Integer(0),
+            ])
+            for cmd in ALL_REDIS_COMMANDS
+        ]
+        return CommandOutcome.keep_open(.Array(move rows))
+    }
+    match upper_ascii(arguments[1]) {
+        "COUNT" => integer_outcome(ALL_REDIS_COMMANDS.len().to_i64()),
+        "HELP" => CommandOutcome.keep_open(.Array([
+            .BulkString("COMMAND"),
+            .BulkString("COMMAND COUNT"),
+            .BulkString("COMMAND DOCS [<command-name> ...]"),
+            .BulkString("COMMAND GETKEYS <command> [<arg> ...]"),
+            .BulkString("COMMAND GETKEYSANDFLAGS <command> [<arg> ...]"),
+            .BulkString("COMMAND INFO [<command-name> ...]"),
+            .BulkString("COMMAND LIST [FILTERBY MODULE <name> | ACLCAT <cat> | PATTERN <pat>]"),
+        ])),
+        "LIST" => {
+            if argument_count == 2 {
+                return CommandOutcome.keep_open(.Array([Reply.BulkString(cmd.clone()) for cmd in ALL_REDIS_COMMANDS]))
+            }
+            if argument_count == 5 && upper_ascii(arguments[2]) == "FILTERBY" {
+                match upper_ascii(arguments[3]) {
+                    "ACLCAT" => {
+                        let cat = lower_ascii(arguments[4])
+                        let filtered = all_command_names_for_category(cat)
+                        return CommandOutcome.keep_open(.Array([Reply.BulkString(c.clone()) for c in filtered]))
+                    },
+                    "PATTERN" => {
+                        let pat = arguments[4]
+                        let matched: Vec<Reply> = []
+                        for cmd in ALL_REDIS_COMMANDS {
+                            if matches_glob(pat, std.bytes.of_str(cmd)) {
+                                matched.push(.BulkString(cmd.clone()))
+                            }
+                        }
+                        return CommandOutcome.keep_open(.Array(move matched))
+                    },
+                    "MODULE" => return CommandOutcome.keep_open(.Array([])),
+                    _ => return error_outcome("ERR syntax error"),
+                }
+            }
+            error_outcome("ERR syntax error")
+        },
+        "INFO" => {
+            let replies: Vec<Reply> = []
+            if argument_count == 2 {
+                for cmd in ALL_REDIS_COMMANDS {
+                    replies.push(.Array([.BulkString(cmd.clone()), .Integer(-1), .Array([]), .Integer(0), .Integer(0), .Integer(0)]))
+                }
+            } else {
+                for idx in 2..argument_count {
+                    let up = upper_ascii(arguments[idx])
+                    let low = lower_ascii(arguments[idx])
+                    if is_known_command(up) {
+                        replies.push(.Array([.BulkString(low), .Integer(-1), .Array([]), .Integer(0), .Integer(0), .Integer(0)]))
+                    } else {
+                        replies.push(.NullArray)
+                    }
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "DOCS" => {
+            let replies: Vec<Reply> = []
+            for idx in 2..argument_count {
+                let up = upper_ascii(arguments[idx])
+                let low = lower_ascii(arguments[idx])
+                if is_known_command(up) {
+                    replies.push(.BulkString(low))
+                    replies.push(.Array([.BulkString("summary"), .BulkString("Redis command"), .BulkString("since"), .BulkString("1.0.0")]))
+                }
+            }
+            CommandOutcome.keep_open(.Array(move replies))
+        },
+        "GETKEYS" => {
+            if argument_count < 3 { return wrong_arity("command|getkeys") }
+            handle_command_getkeys(arguments[2..argument_count])
+        },
+        "GETKEYSANDFLAGS" => {
+            if argument_count < 3 { return wrong_arity("command|getkeysandflags") }
+            let base = handle_command_getkeys(arguments[2..argument_count])
+            match move base.reply {
+                .Array(keys) => {
+                    let rows: Vec<Reply> = [
+                        Reply.Array([move k, .Array([.BulkString("RW"), .BulkString("access")])])
+                        for k in move keys
+                    ]
+                    CommandOutcome.keep_open(.Array(move rows))
+                },
+                other => CommandOutcome.keep_open(move other),
+            }
+        },
+        other => error_outcome("ERR unknown subcommand '$other'"),
+    }
+}

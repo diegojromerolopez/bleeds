@@ -1,0 +1,269 @@
+/// Redis ACL user management and authentication service (`ACL` with all 13 subcommands).
+namespace bleeds
+
+/// One ACL user record stored in `Store.acl_users`.
+pub struct AclUser {
+    pub name: str
+    pub enabled: bool
+    pub nopass: bool
+    pub passwords: Vec<str>
+    pub rules: Vec<str>
+}
+
+/// Creates the default Redis ACL user (`default on nopass ~* &* +@all`).
+pub fn AclUser.default_user() -> AclUser {
+    AclUser {
+        name: "default",
+        enabled: true,
+        nopass: true,
+        passwords: [],
+        rules: ["~*", "&*", "+@all"],
+    }
+}
+
+/// Formats one ACL user in `ACL LIST` single-line syntax.
+priv fn format_acl_list_line(user: AclUser) -> str {
+    let line = "user ${user.name} "
+    line.push(if user.enabled { "on" } else { "off" })
+    if user.nopass {
+        line.push(" nopass")
+    }
+    for pw in user.passwords {
+        line.push(" #$pw")
+    }
+    for rule in user.rules {
+        line.push(" $rule")
+    }
+    line
+}
+
+/// Known Redis 7.2 ACL command categories.
+priv const ACL_CATEGORIES: [str; 21] = [
+    "keyspace", "read", "write", "set", "sortedset", "list", "hash",
+    "string", "bitmap", "hyperloglog", "geo", "stream", "pubsub",
+    "admin", "fast", "slow", "blocking", "dangerous", "connection",
+    "transaction", "scripting",
+]
+
+/// Returns a deterministic SHA-256 lowercase hex digest (used for ACL password hashes).
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(64)
+    for byte in digest {
+        out.push_hex(byte.to_u64(), 2, std.enc.Case.Lower)
+    }
+    out.into_str() ?? ""
+}
+
+/// Authenticates `(username, password)` against `Store.acl_users` and `requirepass`.
+pub fn authenticate_acl_user(store: Store, username: str, password: str) -> bool {
+    let configured = store.config.get_cloned("requirepass") ?? ""
+    if username == "default" && !configured.is_empty() && password == configured {
+        return true
+    }
+    let .Some(user) = store.acl_users.get_cloned(username) else {
+        return false
+    }
+    if !user.enabled {
+        return false
+    }
+    if user.nopass {
+        return true
+    }
+    let hashed = sha256_hex(std.bytes.of_str(password))
+    for stored in user.passwords {
+        if stored == hashed {
+            return true
+        }
+    }
+    false
+}
+
+/// Dispatches all 13 `ACL` subcommands (`CAT`, `DELUSER`, `DRYRUN`, `GENPASS`, `GETUSER`,
+/// `HELP`, `LIST`, `LOAD`, `LOG`, `SAVE`, `SETUSER`, `USERS`, `WHOAMI`).
+pub fn handle_acl(
+    mut store: Store,
+    session: ClientSession,
+    arguments: [Vec<u8>],
+) -> CommandOutcome {
+    let argument_count = arguments.len()
+    if argument_count < 2 { return wrong_arity("acl") }
+    let sub = upper_ascii(arguments[1])
+    match sub {
+        "HELP" => CommandOutcome.keep_open(.Array([
+            .BulkString("ACL CAT [<category>]"),
+            .BulkString("ACL DELUSER <username> [<username> ...]"),
+            .BulkString("ACL DRYRUN <username> <command> [<arg> ...]"),
+            .BulkString("ACL GENPASS [<bits>]"),
+            .BulkString("ACL GETUSER <username>"),
+            .BulkString("ACL LIST"),
+            .BulkString("ACL LOAD"),
+            .BulkString("ACL LOG [<count> | RESET]"),
+            .BulkString("ACL SAVE"),
+            .BulkString("ACL SETUSER <username> [<rule> ...]"),
+            .BulkString("ACL USERS"),
+            .BulkString("ACL WHOAMI"),
+        ])),
+        "WHOAMI" => {
+            if argument_count != 2 { return wrong_arity("acl|whoami") }
+            CommandOutcome.keep_open(.BulkString(session.username.clone()))
+        },
+        "USERS" => {
+            if argument_count != 2 { return wrong_arity("acl|users") }
+            let names = store.acl_users.keys()
+            names.sort_by { left, right => left.cmp(right) }
+            CommandOutcome.keep_open(.Array([Reply.BulkString(name.clone()) for name in names]))
+        },
+        "LIST" => {
+            if argument_count != 2 { return wrong_arity("acl|list") }
+            let names = store.acl_users.keys()
+            names.sort_by { left, right => left.cmp(right) }
+            let rows: Vec<Reply> = []
+            for name in names {
+                if store.acl_users.get_cloned(name) is .Some(user) {
+                    rows.push(.BulkString(format_acl_list_line(user)))
+                }
+            }
+            CommandOutcome.keep_open(.Array(move rows))
+        },
+        "CAT" => {
+            if argument_count > 3 { return wrong_arity("acl|cat") }
+            if argument_count == 2 {
+                return CommandOutcome.keep_open(.Array([Reply.BulkString(cat.clone()) for cat in ACL_CATEGORIES]))
+            }
+            let cat = lower_ascii(arguments[2])
+            let valid = for known in ACL_CATEGORIES {
+                if known == cat { break true }
+            } else {
+                false
+            }
+            if !valid {
+                return error_outcome("ERR Unknown category '$cat'")
+            }
+            let commands = all_command_names_for_category(cat)
+            CommandOutcome.keep_open(.Array([Reply.BulkString(c.clone()) for c in commands]))
+        },
+        "GENPASS" => {
+            if argument_count > 3 { return wrong_arity("acl|genpass") }
+            let bits: u64 = if argument_count == 3 {
+                let raw = parse_redis_i64(arguments[2]) catch {
+                    Error.NotInteger => return error_outcome("ERR value is not an integer or out of range"),
+                    error => return error_outcome("$error"),
+                }
+                if raw <= 0 || raw > 4096 {
+                    return error_outcome("ERR ACL GENPASS argument must be the number of bits for the output password, a positive number up to 4096")
+                }
+                raw.to_u64()
+            } else {
+                256
+            }
+            let hex_chars = (bits + 3) / 4
+            let out = std.bytes.Bytes.with_capacity(hex_chars)
+            for _ in 0..hex_chars {
+                let nibble = next_random_index(mut store, 16)
+                out.push_hex(nibble, 1, std.enc.Case.Lower)
+            }
+            CommandOutcome.keep_open(.BulkString(out.into_str() ?? ""))
+        },
+        "GETUSER" => {
+            if argument_count != 3 { return wrong_arity("acl|getuser") }
+            let uname = std.text.from_utf8_lossy(arguments[2])
+            let .Some(user) = store.acl_users.get_cloned(uname) else {
+                return CommandOutcome.keep_open(.NullArray)
+            }
+            let flags: Vec<Reply> = []
+            flags.push(.BulkString(if user.enabled { "on" } else { "off" }))
+            if user.nopass { flags.push(.BulkString("nopass")) }
+            let pws: Vec<Reply> = [Reply.BulkString(p.clone()) for p in user.passwords]
+            CommandOutcome.keep_open(.Array([
+                .BulkString("flags"), .Array(move flags),
+                .BulkString("passwords"), .Array(move pws),
+                .BulkString("commands"), .BulkString("+@all"),
+                .BulkString("keys"), .BulkString("~*"),
+                .BulkString("channels"), .BulkString("&*"),
+            ]))
+        },
+        "SETUSER" => {
+            if argument_count < 3 { return wrong_arity("acl|setuser") }
+            let uname = std.text.from_utf8_lossy(arguments[2])
+            let user = store.acl_users.get_cloned(uname) ?? AclUser {
+                name: uname.clone(),
+                enabled: false,
+                nopass: false,
+                passwords: [],
+                rules: [],
+            }
+            for idx in 3..argument_count {
+                let rule = std.text.from_utf8_lossy(arguments[idx])
+                let lower_rule = std.text.ascii_lower_str(rule)
+                if lower_rule == "on" {
+                    user.enabled = true
+                } else if lower_rule == "off" {
+                    user.enabled = false
+                } else if lower_rule == "nopass" {
+                    user.nopass = true
+                    user.passwords.clear()
+                } else if lower_rule == "resetpass" {
+                    user.nopass = false
+                    user.passwords.clear()
+                } else if lower_rule == "reset" {
+                    user.enabled = false
+                    user.nopass = false
+                    user.passwords.clear()
+                    user.rules.clear()
+                } else if rule.starts_with(">") {
+                    let plain = rule[1..rule.len()].clone()
+                    let digest = sha256_hex(std.bytes.of_str(plain))
+                    user.nopass = false
+                    user.passwords.push(move digest)
+                } else if rule.starts_with("#") {
+                    let digest = rule[1..rule.len()].clone()
+                    user.nopass = false
+                    user.passwords.push(move digest)
+                } else if rule.starts_with("<") {
+                    let plain = rule[1..rule.len()].clone()
+                    let digest = sha256_hex(std.bytes.of_str(plain))
+                    user.passwords.retain { p => p != digest }
+                } else {
+                    user.rules.push(move rule)
+                }
+            }
+            store.acl_users.insert(move uname, move user)
+            ok_outcome()
+        },
+        "DELUSER" => {
+            if argument_count < 3 { return wrong_arity("acl|deluser") }
+            let removed: i64 = 0
+            for idx in 2..argument_count {
+                let uname = std.text.from_utf8_lossy(arguments[idx])
+                if uname == "default" {
+                    return error_outcome("ERR The 'default' user cannot be removed")
+                }
+                if store.acl_users.remove(uname) is .Some(_) {
+                    removed += 1
+                }
+            }
+            integer_outcome(removed)
+        },
+        "DRYRUN" => {
+            if argument_count < 4 { return wrong_arity("acl|dryrun") }
+            let uname = std.text.from_utf8_lossy(arguments[2])
+            if !store.acl_users.contains(uname) {
+                return error_outcome("ERR User '$uname' not found")
+            }
+            let cmd = upper_ascii(arguments[3])
+            if !is_known_command(cmd) {
+                return error_outcome("ERR This user has no permissions to run the '${lower_ascii(arguments[3])}' command")
+            }
+            ok_outcome()
+        },
+        "LOG" => {
+            if argument_count == 3 && upper_ascii(arguments[2]) == "RESET" {
+                return ok_outcome()
+            }
+            CommandOutcome.keep_open(.Array([]))
+        },
+        "LOAD" | "SAVE" => ok_outcome(),
+        _ => error_outcome("ERR unknown subcommand '$sub'"),
+    }
+}

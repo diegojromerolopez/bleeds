@@ -279,6 +279,14 @@ class TestBleedsEndToEnd(unittest.TestCase):
         self.raw_client.restore(b"lua:copy", 0, dumped, replace=True)
         self.assertEqual(self.client.get("lua:copy"), "from-lua")
 
+        # ACL, CLUSTER KEYSLOT, XSETID, COMMAND COUNT
+        self.assertEqual(self.client.execute_command("ACL", "WHOAMI"), "default")
+        self.assertEqual(self.client.execute_command("CLUSTER", "KEYSLOT", "foo"), 12182)
+        self.assertEqual(self.client.execute_command("CLUSTER", "KEYSLOT", "{foo}bar"), 12182)
+        self.assertEqual(self.client.command_count(), 242)
+        self.client.xadd("xset_stream", {"f": "1"}, id="1-1")
+        self.assertTrue(self.client.execute_command("XSETID", "xset_stream", "5-0"))
+
 
 @unittest.skipIf(REMOTE_HOST is not None, "Local process restart test skipped in remote container mode")
 class TestBleedsPersistence(unittest.TestCase):

@@ -22,6 +22,7 @@ pub struct ClientSession {
     pub client_id: i32
     pub selected_database: DbIndex
     pub client_name: str
+    pub username: str
     pub protocol_version: u8
     pub authenticated: bool
     pub reply_mode: ReplyMode
@@ -37,6 +38,7 @@ pub fn ClientSession.new() -> ClientSession {
         client_id: 0,
         selected_database: 0,
         client_name: "",
+        username: "default",
         protocol_version: 2,
         authenticated: false,
         reply_mode: .On,
@@ -284,18 +286,19 @@ pub fn replay_aof_command(
     }
 }
 
-priv fn is_known_command(name: str) -> bool {
+pub fn is_known_command(name: str) -> bool {
     match name {
         "PING" | "ECHO" | "QUIT" | "SELECT" | "CLIENT" | "COMMAND" | "INFO" | "CONFIG"
         | "FUNCTION" | "SCRIPT" | "HELLO" | "TIME" | "DBSIZE" | "FLUSHDB" | "FLUSHALL"
         | "SWAPDB" | "WATCH" | "UNWATCH" | "MULTI" | "EXEC" | "DISCARD"
         | "AUTH" | "ROLE" | "LASTSAVE" | "SAVE" | "BGSAVE" | "BGREWRITEAOF"
         | "LATENCY" | "SLOWLOG" | "LOLWUT" | "RESET" | "MONITOR" | "REPLICAOF"
-        | "SLAVEOF" | "SHUTDOWN"
+        | "SLAVEOF" | "SHUTDOWN" | "ACL" | "CLUSTER" | "ASKING" | "READONLY" | "READWRITE"
+        | "SENTINEL" | "DEBUG" | "FAILOVER" | "MODULE" | "PSYNC" | "REPLCONF" | "SYNC"
         | "DEL" | "UNLINK" | "EXISTS" | "TYPE" | "KEYS" | "SCAN" | "RANDOMKEY" | "RENAME"
         | "RENAMENX" | "MOVE" | "COPY" | "TOUCH" | "EXPIRE" | "PEXPIRE" | "EXPIREAT"
         | "PEXPIREAT" | "TTL" | "PTTL" | "EXPIRETIME" | "PEXPIRETIME" | "PERSIST"
-        | "DUMP" | "RESTORE" | "OBJECT" | "MEMORY" | "SORT" | "SORT_RO"
+        | "DUMP" | "RESTORE" | "RESTORE-ASKING" | "OBJECT" | "MEMORY" | "SORT" | "SORT_RO"
         | "MIGRATE" | "WAIT" | "WAITAOF"
         | "GET" | "SET" | "SETNX" | "SETEX" | "PSETEX" | "GETSET" | "GETDEL" | "GETEX"
         | "MGET" | "MSET" | "MSETNX" | "MSETEX" | "APPEND" | "STRLEN" | "GETRANGE" | "SUBSTR"
@@ -325,7 +328,7 @@ priv fn is_known_command(name: str) -> bool {
         | "GEORADIUSBYMEMBER" | "GEORADIUSBYMEMBER_RO" | "GEOSEARCH" | "GEOSEARCHSTORE"
         | "PFADD" | "PFCOUNT" | "PFMERGE" | "PFDEBUG" | "PFSELFTEST"
         | "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XREAD"
-        | "XGROUP" | "XREADGROUP" | "XACK" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "XINFO"
+        | "XGROUP" | "XREADGROUP" | "XACK" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "XINFO" | "XSETID"
         | "EVAL" | "EVALSHA" | "EVAL_RO" | "EVALSHA_RO" | "FCALL" | "FCALL_RO" => true,
         _ => false,
     }
@@ -362,13 +365,20 @@ pub fn execute_single_command(
             | "SLAVEOF" | "SHUTDOWN" => {
                 handle_server_extended(mut store, mut session, name, arguments)
             },
+            "ACL" => handle_acl(mut store, session, arguments),
+            "CLUSTER" | "ASKING" | "READONLY" | "READWRITE" => {
+                handle_cluster(mut store, session.selected_database, name, arguments)?
+            },
+            "MODULE" | "DEBUG" | "SENTINEL" | "FAILOVER" | "PSYNC" | "SYNC" | "REPLCONF" => {
+                handle_admin_extended(mut store, session.selected_database, name, arguments)?
+            },
             "SCAN" => handle_scan(mut store, session.selected_database, arguments)?,
             "HSCAN" | "SSCAN" | "ZSCAN" => {
                 handle_collection_scan(mut store, session.selected_database, name, arguments)?
             },
             "HRANDFIELD" => handle_hrandfield(mut store, session, arguments)?,
             "SORT" | "SORT_RO" => handle_sort(mut store, session.selected_database, name, arguments)?,
-            "DUMP" | "RESTORE" | "OBJECT" | "MEMORY" | "MIGRATE" | "WAIT" | "WAITAOF" => {
+            "DUMP" | "RESTORE" | "RESTORE-ASKING" | "OBJECT" | "MEMORY" | "MIGRATE" | "WAIT" | "WAITAOF" => {
                 handle_generic_extended(mut store, session.selected_database, name, arguments)?
             },
             "BITCOUNT" | "BITPOS" | "BITOP" | "BITFIELD" | "BITFIELD_RO" => {
@@ -424,7 +434,7 @@ pub fn execute_single_command(
                 handle_hll(mut store, session.selected_database, name, arguments)?
             },
             "XADD" | "XLEN" | "XRANGE" | "XREVRANGE" | "XDEL" | "XTRIM" | "XREAD"
-            | "XGROUP" | "XREADGROUP" | "XACK" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "XINFO" => {
+            | "XGROUP" | "XREADGROUP" | "XACK" | "XPENDING" | "XCLAIM" | "XAUTOCLAIM" | "XINFO" | "XSETID" => {
                 handle_stream(mut store, session, name, arguments)?
             },
             _ => {
@@ -534,6 +544,25 @@ priv fn handle_server(
         "CLIENT" => {
             if argument_count < 2 { return wrong_arity("client") }
             match upper_ascii(arguments[1]) {
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("CLIENT CACHING YES|NO"),
+                    .BulkString("CLIENT GETNAME"),
+                    .BulkString("CLIENT GETREDIR"),
+                    .BulkString("CLIENT ID"),
+                    .BulkString("CLIENT INFO"),
+                    .BulkString("CLIENT KILL <filter>"),
+                    .BulkString("CLIENT LIST [TYPE normal|master|replica|pubsub] [ID id ...]"),
+                    .BulkString("CLIENT NO-EVICT ON|OFF"),
+                    .BulkString("CLIENT NO-TOUCH ON|OFF"),
+                    .BulkString("CLIENT PAUSE <timeout> [WRITE|ALL]"),
+                    .BulkString("CLIENT REPLY ON|OFF|SKIP"),
+                    .BulkString("CLIENT SETINFO LIB-NAME|LIB-VER <value>"),
+                    .BulkString("CLIENT SETNAME <name>"),
+                    .BulkString("CLIENT TRACKING ON|OFF [...]"),
+                    .BulkString("CLIENT TRACKINGINFO"),
+                    .BulkString("CLIENT UNBLOCK <id> [TIMEOUT|ERROR]"),
+                    .BulkString("CLIENT UNPAUSE"),
+                ])),
                 "SETNAME" => {
                     if argument_count != 3 { return wrong_arity("client|setname") }
                     session.client_name = std.text.from_utf8_lossy(arguments[2])
@@ -548,6 +577,19 @@ priv fn handle_server(
                     }
                 },
                 "ID" => integer_outcome(session.client_id.to_i64()),
+                "INFO" | "LIST" => {
+                    let db_num: u64 = session.selected_database
+                    let info_line = "id=${session.client_id} addr=127.0.0.1:0 name=${session.client_name} db=${db_num} user=${session.username} resp=${session.protocol_version}\n"
+                    CommandOutcome.keep_open(.BulkString(move info_line))
+                },
+                "GETREDIR" => integer_outcome(-1),
+                "TRACKINGINFO" => CommandOutcome.keep_open(.Array([
+                    .BulkString("flags"), .Array([.BulkString("off")]),
+                    .BulkString("redirect"), .Integer(-1),
+                    .BulkString("prefixes"), .Array([]),
+                ])),
+                "KILL" => integer_outcome(0),
+                "CACHING" | "NO-EVICT" | "NO-TOUCH" | "PAUSE" | "SETINFO" | "TRACKING" | "UNPAUSE" => ok_outcome(),
                 "UNBLOCK" => {
                     if argument_count < 3 || argument_count > 4 { return wrong_arity("client|unblock") }
                     let target_raw = parse_redis_i64(arguments[2]) catch {
@@ -571,18 +613,10 @@ priv fn handle_server(
                         integer_outcome(0)
                     }
                 },
-                _ => ok_outcome(),
+                other => error_outcome("ERR unknown subcommand '$other'"),
             }
         },
-        "COMMAND" => {
-            if argument_count >= 2 && upper_ascii(arguments[1]) == "COUNT" {
-                integer_outcome(170)
-            } else if argument_count >= 3 && upper_ascii(arguments[1]) == "GETKEYS" {
-                handle_command_getkeys(arguments[2..argument_count])
-            } else {
-                CommandOutcome.keep_open(.Array([]))
-            }
-        },
+        "COMMAND" => handle_command_introspection(arguments),
         "INFO" => {
             let connected = if store.connected_clients > 0 { store.connected_clients } else { 1 }
             let blocked_count = store.blocked_client_ids.len()
@@ -655,6 +689,13 @@ priv fn handle_server(
                     }
                     ok_outcome()
                 },
+                "REWRITE" => ok_outcome(),
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("CONFIG GET <pattern>"),
+                    .BulkString("CONFIG RESETSTAT"),
+                    .BulkString("CONFIG REWRITE"),
+                    .BulkString("CONFIG SET <parameter> <value> [<parameter> <value> ...]"),
+                ])),
                 _ => error_outcome("ERR unknown subcommand '$subcommand'"),
             }
         },

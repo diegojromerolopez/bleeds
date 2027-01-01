@@ -164,6 +164,52 @@ pub fn handle_stream(
         "XCLAIM" => handle_xclaim(mut store, database, arguments)?,
         "XAUTOCLAIM" => handle_xautoclaim(mut store, database, arguments)?,
         "XINFO" => handle_xinfo(mut store, database, arguments)?,
+        "XSETID" => {
+            if argument_count < 3 { return wrong_arity("xsetid") }
+            let new_last_id = parse_stream_id_default(arguments[2], 0)?
+            let set_entries_added: Option<u64> = .None
+            let set_max_deleted: Option<StreamId> = .None
+            let idx: u64 = 3
+            while idx < argument_count {
+                let opt = upper_ascii(arguments[idx])
+                if opt == "ENTRIESADDED" && idx + 1 < argument_count {
+                    let raw = parse_redis_i64(arguments[idx + 1])?
+                    if raw < 0 { return error_outcome("ERR entries_added must be positive") }
+                    set_entries_added = .Some(raw.to_u64())
+                    idx += 2
+                } else if opt == "MAXDELETEDID" && idx + 1 < argument_count {
+                    set_max_deleted = .Some(parse_stream_id_default(arguments[idx + 1], 0)?)
+                    idx += 2
+                } else {
+                    fail Error.SyntaxError
+                }
+            }
+            let .Some((stream, expire_at)) = take_stream(mut store, database, arguments[1])? else {
+                fail Error.NoSuchKey
+            }
+            if compare_stream_ids(new_last_id, stream.last_id) == .Less {
+                put_stream(mut store, database, arguments[1], move stream, expire_at, false)
+                return error_outcome("ERR The ID specified in XSETID is smaller than the target stream top item")
+            }
+            if set_entries_added is .Some(n) {
+                if n < stream.entries.len() {
+                    put_stream(mut store, database, arguments[1], move stream, expire_at, false)
+                    return error_outcome("ERR The entries_added specified in XSETID is smaller than the stream length")
+                }
+                stream.entries_added = n
+            }
+            if set_max_deleted is .Some(md) {
+                if compare_stream_ids(md, new_last_id) == .Greater {
+                    put_stream(mut store, database, arguments[1], move stream, expire_at, false)
+                    return error_outcome("ERR The ID specified in XSETID is smaller than provided max_deleted_entry_id")
+                }
+                stream.max_deleted_id = md
+            }
+            stream.last_id = new_last_id
+            put_stream(mut store, database, arguments[1], move stream, expire_at, true)
+            record_mutation(database, arguments)
+            ok_outcome()
+        },
         _ => error_outcome("ERR unknown command"),
     }
 }

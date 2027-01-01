@@ -821,7 +821,7 @@ pub fn handle_generic_extended(
             let serialized = serialize_value_dump(store.databases[database].entries.values_view()[index].value)
             CommandOutcome.keep_open(.BulkBytes(move serialized))
         },
-        "RESTORE" => {
+        "RESTORE" | "RESTORE-ASKING" => {
             if argument_count < 4 { return wrong_arity("restore") }
             let ttl = parse_redis_i64(arguments[2])?
             if ttl < 0 {
@@ -1039,13 +1039,23 @@ pub fn handle_server_extended(
     match name {
         "AUTH" => {
             if argument_count < 2 || argument_count > 3 { return wrong_arity("auth") }
+            let username = if argument_count == 3 {
+                std.text.from_utf8_lossy(arguments[1])
+            } else {
+                "default"
+            }
             let password = std.text.from_utf8_lossy(if argument_count == 3 { arguments[2] } else { arguments[1] })
             let configured = store.config.get_cloned("requirepass") ?? ""
-            if configured.is_empty() {
+            let has_default_pw = match store.acl_users.get_view("default") {
+                .Some(u) => !u.nopass,
+                .None => false,
+            }
+            if username == "default" && configured.is_empty() && !has_default_pw {
                 return error_outcome("ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?")
             }
-            if password == configured {
+            if authenticate_acl_user(store, username, password) {
                 session.authenticated = true
+                session.username = move username
                 ok_outcome()
             } else {
                 error_outcome("WRONGPASS invalid username-password pair or user is disabled.")
@@ -1085,11 +1095,18 @@ pub fn handle_server_extended(
         "LATENCY" => {
             if argument_count < 2 { return wrong_arity("latency") }
             match upper_ascii(arguments[1]) {
-                "LATEST" | "HISTORY" => CommandOutcome.keep_open(.Array([])),
+                "LATEST" | "HISTORY" | "HISTOGRAM" => CommandOutcome.keep_open(.Array([])),
                 "RESET" => integer_outcome(0),
                 "DOCTOR" => CommandOutcome.keep_open(.BulkString("Dave, I have observed latency spikes in this Redis instance.")),
                 "GRAPH" => CommandOutcome.keep_open(.BulkString("")),
-                "HELP" => CommandOutcome.keep_open(.Array([.BulkString("LATENCY LATEST|HISTORY|RESET|DOCTOR")])),
+                "HELP" => CommandOutcome.keep_open(.Array([
+                    .BulkString("LATENCY DOCTOR"),
+                    .BulkString("LATENCY GRAPH <event>"),
+                    .BulkString("LATENCY HISTOGRAM [<command> ...]"),
+                    .BulkString("LATENCY HISTORY <event>"),
+                    .BulkString("LATENCY LATEST"),
+                    .BulkString("LATENCY RESET [<event> ...]"),
+                ])),
                 other => error_outcome("ERR unknown subcommand '$other'"),
             }
         },
